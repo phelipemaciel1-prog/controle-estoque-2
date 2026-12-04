@@ -1,0 +1,344 @@
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { BrowserMultiFormatReader } from '@zxing/browser';
+import {
+  AlertCircle,
+  Camera,
+  CheckCircle2,
+  Eye,
+  ScanBarcode,
+  Search,
+  Sparkles,
+  StopCircle,
+} from 'lucide-react';
+import { createWorker } from 'tesseract.js';
+import { apiFetch } from '../lib/api';
+import type { Equipment, InventorySession } from '../types';
+
+interface ScannerOcrViewProps {
+  syncTrigger: number;
+  onOpenEquipment: (rg: string) => void;
+}
+
+export const ScannerOcrView: React.FC<ScannerOcrViewProps> = ({ syncTrigger, onOpenEquipment }) => {
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const readerRef = useRef<BrowserMultiFormatReader | null>(null);
+  const controlsRef = useRef<{ stop: () => void } | null>(null);
+
+  const [cameraActive, setCameraActive] = useState(false);
+  const [ocrBusy, setOcrBusy] = useState(false);
+  const [codeInput, setCodeInput] = useState('');
+  const [readMethod, setReadMethod] = useState<'CODIGO_BARRAS' | 'OCR' | 'MANUAL'>('MANUAL');
+  const [lookupResult, setLookupResult] = useState<{ found: boolean; equipment: Equipment | null } | null>(null);
+  const [openInventories, setOpenInventories] = useState<InventorySession[]>([]);
+  const [selectedInventoryId, setSelectedInventoryId] = useState<number | ''>('');
+  const [statusMsg, setStatusMsg] = useState('');
+  const [errorMsg, setErrorMsg] = useState('');
+
+  const loadInventories = useCallback(async () => {
+    try {
+      const res = await apiFetch<{ inventories: InventorySession[] }>('/api/inventories');
+      const active = res.inventories.filter((i) => i.status === 'ABERTO');
+      setOpenInventories(active);
+      if (active.length > 0 && selectedInventoryId === '') {
+        setSelectedInventoryId(active[0].id);
+      }
+    } catch {
+      // ignore
+    }
+  }, [selectedInventoryId]);
+
+  useEffect(() => {
+    loadInventories();
+  }, [loadInventories, syncTrigger]);
+
+  const stopCamera = useCallback(() => {
+    if (controlsRef.current) {
+      try {
+        controlsRef.current.stop();
+      } catch {
+        // ignore
+      }
+      controlsRef.current = null;
+    }
+    if (videoRef.current?.srcObject) {
+      const stream = videoRef.current.srcObject as MediaStream;
+      stream.getTracks().forEach((t) => t.stop());
+      videoRef.current.srcObject = null;
+    }
+    setCameraActive(false);
+  }, []);
+
+  useEffect(() => {
+    return () => stopCamera();
+  }, [stopCamera]);
+
+  const lookupCode = async (code: string, method: 'CODIGO_BARRAS' | 'OCR' | 'MANUAL') => {
+    const clean = code.trim();
+    if (!clean) return;
+    setErrorMsg('');
+    setStatusMsg('');
+    setReadMethod(method);
+    try {
+      const res = await apiFetch<{ found: boolean; equipment: Equipment | null }>(
+        `/api/scanner/lookup?code=${encodeURIComponent(clean)}`
+      );
+      setLookupResult(res);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Erro ao consultar código.');
+    }
+  };
+
+  const startBarcodeScanner = async () => {
+    setErrorMsg('');
+    setStatusMsg('');
+    try {
+      const reader = new BrowserMultiFormatReader();
+      readerRef.current = reader;
+      setCameraActive(true);
+
+      const controls = await reader.decodeFromConstraints(
+        { video: { facingMode: { ideal: 'environment' } } },
+        videoRef.current!,
+        (result) => {
+          if (result) {
+            const text = result.getText().trim();
+            if (text) {
+              setCodeInput(text);
+              setReadMethod('CODIGO_BARRAS');
+              setStatusMsg(`Código lido via câmera: ${text}`);
+              lookupCode(text, 'CODIGO_BARRAS');
+            }
+          }
+        }
+      );
+      controlsRef.current = controls;
+    } catch (err) {
+      setCameraActive(false);
+      setErrorMsg(err instanceof Error ? err.message : 'Não foi possível iniciar a câmera.');
+    }
+  };
+
+  const captureOcrFrame = async () => {
+    if (!videoRef.current || !canvasRef.current) return;
+    setOcrBusy(true);
+    setErrorMsg('');
+    setStatusMsg('Executando OCR no frame capturado...');
+    try {
+      const video = videoRef.current;
+      const canvas = canvasRef.current;
+      canvas.width = video.videoWidth || 1280;
+      canvas.height = video.videoHeight || 720;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) throw new Error('Canvas indisponível.');
+      ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+
+      const worker = await createWorker('eng');
+      const { data } = await worker.recognize(canvas);
+      await worker.terminate();
+
+      const rawText = data.text || '';
+      // Prefer RG-like patterns (e.g., 2221927801988-2 or 8+ alphanumeric chars)
+      const rgMatch =
+        rawText.match(/\b\d{10,15}-\d\b/) ||
+        rawText.match(/\b[A-Z0-9-]{7,18}\b/i);
+      const extracted = (rgMatch ? rgMatch[0] : rawText.replace(/\s+/g, ' ').trim()).trim();
+
+      if (!extracted) {
+        setErrorMsg('Nenhum texto legível encontrado. Aproxime a placa/etiqueta e tente novamente.');
+        setStatusMsg('');
+      } else {
+        setCodeInput(extracted);
+        setReadMethod('OCR');
+        setStatusMsg(`OCR identificou "${extracted}". Confira/corrija se necessário e pesquise.`);
+        await lookupCode(extracted, 'OCR');
+      }
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Falha no reconhecimento OCR.');
+    } finally {
+      setOcrBusy(false);
+    }
+  };
+
+  const handleRegisterInInventory = async () => {
+    if (!selectedInventoryId || !codeInput.trim()) return;
+    setErrorMsg('');
+    setStatusMsg('');
+    try {
+      const res = await apiFetch<{ scanStatus: string; rg: string }>(
+        `/api/inventories/${selectedInventoryId}/scan`,
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            rg: codeInput.trim(),
+            read_method: readMethod,
+          }),
+        }
+      );
+      setStatusMsg(`RG ${res.rg} registrado no inventário com status: ${res.scanStatus}.`);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Falha ao registrar no inventário.');
+    }
+  };
+
+  return (
+    <div className="space-y-4 max-w-3xl mx-auto">
+      <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4 sm:p-5 space-y-4">
+        <div>
+          <h2 className="font-display font-semibold text-base flex items-center gap-2">
+            <ScanBarcode className="w-5 h-5 text-blue-600" />
+            Scanner de Código de Barras & OCR (Celular e PC)
+          </h2>
+          <p className="text-xs text-slate-500 mt-1">
+            Aponte a câmera para o código de barras ou placa de RG, corrija se necessário e consulte ou registre direto no inventário aberto.
+          </p>
+        </div>
+
+        <div className="flex flex-wrap gap-2">
+          {!cameraActive ? (
+            <button
+              type="button"
+              onClick={startBarcodeScanner}
+              className="inline-flex items-center gap-2 px-4 py-2.5 text-sm font-medium text-white rounded-lg min-h-[44px]"
+              style={{ backgroundColor: 'var(--tec-button-bg)' }}
+            >
+              <Camera className="w-4 h-4" />
+              Abrir Câmera (Leitor + OCR)
+            </button>
+          ) : (
+            <>
+              <button
+                type="button"
+                onClick={captureOcrFrame}
+                disabled={ocrBusy}
+                className="inline-flex items-center gap-2 px-4 py-2.5 text-sm font-medium rounded-lg bg-emerald-600 text-white hover:bg-emerald-700 min-h-[44px]"
+              >
+                <Sparkles className="w-4 h-4" />
+                {ocrBusy ? 'Lendo OCR...' : 'Capturar Texto / RG via OCR'}
+              </button>
+              <button
+                type="button"
+                onClick={stopCamera}
+                className="inline-flex items-center gap-2 px-4 py-2.5 text-sm font-medium rounded-lg border border-slate-300 dark:border-slate-700 min-h-[44px]"
+              >
+                <StopCircle className="w-4 h-4" />
+                Fechar Câmera
+              </button>
+            </>
+          )}
+        </div>
+
+        <div className={cameraActive ? 'relative rounded-xl overflow-hidden bg-black border border-slate-800' : 'hidden'}>
+          <video ref={videoRef} className="w-full max-h-72 object-cover" muted playsInline />
+          <canvas ref={canvasRef} className="hidden" />
+        </div>
+
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            lookupCode(codeInput, readMethod);
+          }}
+          className="flex flex-col sm:flex-row gap-2"
+        >
+          <input
+            type="text"
+            value={codeInput}
+            onChange={(e) => {
+              setCodeInput(e.target.value);
+              setReadMethod('MANUAL');
+            }}
+            placeholder="Digite, bipe ou corrija o RG / Etiqueta lida..."
+            className="flex-1 px-3 py-2.5 text-sm rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 font-mono min-h-[44px]"
+          />
+          <button
+            type="submit"
+            className="inline-flex items-center justify-center gap-2 px-4 py-2.5 text-sm font-medium rounded-lg border border-slate-300 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 min-h-[44px]"
+          >
+            <Search className="w-4 h-4" />
+            Consultar
+          </button>
+        </form>
+
+        {statusMsg && (
+          <div className="p-3 rounded-lg bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-900 text-xs text-emerald-800 dark:text-emerald-200 flex items-center gap-2">
+            <CheckCircle2 className="w-4 h-4 shrink-0" />
+            <span>{statusMsg}</span>
+          </div>
+        )}
+        {errorMsg && (
+          <div className="p-3 rounded-lg bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900 text-xs text-red-700 dark:text-red-300 flex items-center gap-2">
+            <AlertCircle className="w-4 h-4 shrink-0" />
+            <span>{errorMsg}</span>
+          </div>
+        )}
+      </div>
+
+      {lookupResult && (
+        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 space-y-4">
+          {lookupResult.found && lookupResult.equipment ? (
+            <>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <span className="font-mono text-lg font-bold text-slate-900 dark:text-slate-100">
+                    RG {lookupResult.equipment.rg}
+                  </span>
+                  <div className="text-xs text-slate-500 mt-0.5">
+                    {lookupResult.equipment.cdd} · {lookupResult.equipment.logomarca} · {lookupResult.equipment.modelo}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => onOpenEquipment(lookupResult.equipment!.rg)}
+                  className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700"
+                >
+                  <Eye className="w-4 h-4" />
+                  Abrir Ficha Completa
+                </button>
+              </div>
+              <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 text-xs bg-slate-50 dark:bg-slate-800/40 p-3 rounded-lg">
+                <div>
+                  <span className="text-slate-500">Etiqueta:</span>{' '}
+                  <span className="font-mono">{lookupResult.equipment.etiqueta || '—'}</span>
+                </div>
+                <div>
+                  <span className="text-slate-500">Status:</span> {lookupResult.equipment.status}
+                </div>
+                <div>
+                  <span className="text-slate-500">Condição:</span> {lookupResult.equipment.condicao || '—'}
+                </div>
+              </div>
+            </>
+          ) : (
+            <div className="text-sm text-amber-700 dark:text-amber-300">
+              Código <strong>{codeInput}</strong> não encontrado no estoque ativo. Você pode registrá-lo como excedente/não cadastrado em um inventário aberto abaixo.
+            </div>
+          )}
+
+          {openInventories.length > 0 && (
+            <div className="pt-3 border-t border-slate-200 dark:border-slate-800 flex flex-col sm:flex-row gap-2">
+              <select
+                value={selectedInventoryId}
+                onChange={(e) => setSelectedInventoryId(Number(e.target.value))}
+                className="flex-1 px-3 py-2 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 min-h-[44px]"
+              >
+                {openInventories.map((inv) => (
+                  <option key={inv.id} value={inv.id}>
+                    {inv.code} · {inv.title} ({inv.cdd_filter})
+                  </option>
+                ))}
+              </select>
+              <button
+                type="button"
+                onClick={handleRegisterInInventory}
+                className="px-4 py-2 text-xs font-medium text-white rounded-lg min-h-[44px]"
+                style={{ backgroundColor: 'var(--tec-button-bg)' }}
+              >
+                Confirmar Presença no Inventário
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+};

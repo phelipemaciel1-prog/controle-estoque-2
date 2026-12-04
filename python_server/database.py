@@ -1,0 +1,420 @@
+import json
+import sqlite3
+from datetime import datetime, timezone
+from pathlib import Path
+
+from auth import hash_password
+from paths import ensure_tec_directories, get_bundled_resource_dir
+
+DEFAULT_USER_COLUMNS = ["cdd", "rg", "logomarca", "modelo", "etiqueta", "status", "condicao", "data_estoque"]
+ALL_EQUIPMENT_COLUMNS = [
+    "cdd", "rg", "logomarca", "modelo", "etiqueta", "status", "condicao",
+    "descricao", "endereco", "patrimonio", "voltagem", "nf", "os", "hu",
+    "contrato", "sta", "data_estoque", "data_fabricacao", "quantidade",
+    "reservado", "saldo", "legenda", "cliente_nacional", "canal", "conectividade",
+]
+
+
+def get_db_path() -> Path:
+    paths = ensure_tec_directories()
+    return Path(paths["banco_de_dados"]) / "tec_estoque.db"
+
+
+def get_connection() -> sqlite3.Connection:
+    conn = sqlite3.connect(str(get_db_path()), check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA foreign_keys=ON")
+    return conn
+
+
+def init_db() -> None:
+    conn = get_connection()
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS users (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          username TEXT NOT NULL UNIQUE,
+          full_name TEXT NOT NULL,
+          password_hash TEXT NOT NULL,
+          role TEXT NOT NULL DEFAULT 'OPERADOR',
+          permissions_json TEXT,
+          is_active INTEGER NOT NULL DEFAULT 1,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS sessions (
+          token TEXT PRIMARY KEY,
+          user_id INTEGER NOT NULL,
+          expires_at TEXT NOT NULL,
+          created_at TEXT NOT NULL,
+          FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+        );
+
+        CREATE TABLE IF NOT EXISTS equipments (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          rg TEXT NOT NULL UNIQUE,
+          cdd TEXT NOT NULL DEFAULT '',
+          logomarca TEXT NOT NULL DEFAULT '',
+          modelo TEXT NOT NULL DEFAULT '',
+          etiqueta TEXT NOT NULL DEFAULT '',
+          status TEXT NOT NULL DEFAULT 'Disponível',
+          condicao TEXT NOT NULL DEFAULT '',
+          sta TEXT NOT NULL DEFAULT '',
+          data_estoque TEXT NOT NULL DEFAULT '',
+          hu TEXT NOT NULL DEFAULT '',
+          contrato TEXT NOT NULL DEFAULT '',
+          nf TEXT NOT NULL DEFAULT '',
+          os TEXT NOT NULL DEFAULT '',
+          descricao TEXT NOT NULL DEFAULT '',
+          endereco TEXT NOT NULL DEFAULT '',
+          quantidade REAL NOT NULL DEFAULT 1,
+          reservado REAL NOT NULL DEFAULT 0,
+          saldo REAL NOT NULL DEFAULT 1,
+          data_fabricacao TEXT NOT NULL DEFAULT '',
+          patrimonio TEXT NOT NULL DEFAULT '',
+          voltagem TEXT NOT NULL DEFAULT '',
+          legenda TEXT NOT NULL DEFAULT '',
+          cliente_nacional TEXT NOT NULL DEFAULT '',
+          canal TEXT NOT NULL DEFAULT '',
+          conectividade TEXT NOT NULL DEFAULT '',
+          logsmart_raw_json TEXT NOT NULL DEFAULT '{}',
+          tec_overrides_json TEXT NOT NULL DEFAULT '{}',
+          locked_fields_json TEXT NOT NULL DEFAULT '[]',
+          custom_fields_json TEXT NOT NULL DEFAULT '{}',
+          source_version_id INTEGER,
+          is_active INTEGER NOT NULL DEFAULT 1,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          updated_by TEXT NOT NULL DEFAULT 'Sistema'
+        );
+
+        CREATE TABLE IF NOT EXISTS observations (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          equipment_rg TEXT NOT NULL,
+          content TEXT NOT NULL,
+          author_id INTEGER,
+          author_name TEXT NOT NULL,
+          created_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS movement_logs (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          equipment_rg TEXT NOT NULL,
+          action_type TEXT NOT NULL,
+          summary TEXT NOT NULL,
+          details_json TEXT NOT NULL DEFAULT '{}',
+          user_id INTEGER,
+          user_name TEXT NOT NULL,
+          created_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS attachments (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          equipment_rg TEXT NOT NULL,
+          category TEXT NOT NULL,
+          original_name TEXT NOT NULL,
+          stored_name TEXT NOT NULL,
+          rel_path TEXT NOT NULL,
+          mime_type TEXT NOT NULL,
+          size_bytes INTEGER NOT NULL DEFAULT 0,
+          uploaded_by TEXT NOT NULL,
+          created_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS fiscal_records (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          equipment_rg TEXT NOT NULL,
+          nf_type TEXT NOT NULL,
+          nf_number TEXT NOT NULL DEFAULT '',
+          access_key TEXT NOT NULL DEFAULT '',
+          issue_date TEXT NOT NULL DEFAULT '',
+          status TEXT NOT NULL DEFAULT 'Pendente',
+          notes TEXT NOT NULL DEFAULT '',
+          pdf_attachment_id INTEGER,
+          xml_attachment_id INTEGER,
+          updated_by TEXT NOT NULL,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS import_versions (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          version_number INTEGER NOT NULL,
+          filename TEXT NOT NULL,
+          stored_path TEXT NOT NULL DEFAULT '',
+          total_rows INTEGER NOT NULL DEFAULT 0,
+          status TEXT NOT NULL DEFAULT 'EM_CONFERENCIA',
+          summary_json TEXT NOT NULL DEFAULT '{}',
+          uploaded_by TEXT NOT NULL,
+          created_at TEXT NOT NULL,
+          approved_at TEXT
+        );
+
+        CREATE TABLE IF NOT EXISTS import_diffs (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          version_id INTEGER NOT NULL,
+          rg TEXT NOT NULL,
+          diff_type TEXT NOT NULL,
+          changed_fields_json TEXT NOT NULL DEFAULT '[]',
+          previous_data_json TEXT NOT NULL DEFAULT '{}',
+          new_data_json TEXT NOT NULL DEFAULT '{}',
+          resolution TEXT NOT NULL DEFAULT 'PENDENTE',
+          resolved_by TEXT,
+          resolved_at TEXT,
+          FOREIGN KEY (version_id) REFERENCES import_versions(id) ON DELETE CASCADE
+        );
+
+        CREATE TABLE IF NOT EXISTS inventories (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          code TEXT NOT NULL UNIQUE,
+          title TEXT NOT NULL,
+          inventory_type TEXT NOT NULL DEFAULT 'SEMANAL',
+          cdd_filter TEXT NOT NULL DEFAULT 'TODOS',
+          status TEXT NOT NULL DEFAULT 'ABERTO',
+          responsible_name TEXT NOT NULL,
+          participants_json TEXT NOT NULL DEFAULT '[]',
+          expected_count INTEGER NOT NULL DEFAULT 0,
+          notes TEXT NOT NULL DEFAULT '',
+          created_by TEXT NOT NULL,
+          created_at TEXT NOT NULL,
+          paused_at TEXT,
+          closed_at TEXT,
+          applied_to_stock INTEGER NOT NULL DEFAULT 0
+        );
+
+        CREATE TABLE IF NOT EXISTS inventory_scans (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          inventory_id INTEGER NOT NULL,
+          rg TEXT NOT NULL,
+          scan_status TEXT NOT NULL,
+          read_method TEXT NOT NULL DEFAULT 'MANUAL',
+          found_cdd TEXT NOT NULL DEFAULT '',
+          notes TEXT NOT NULL DEFAULT '',
+          scanned_by TEXT NOT NULL,
+          scanned_at TEXT NOT NULL,
+          resolved_action TEXT NOT NULL DEFAULT 'PENDENTE',
+          FOREIGN KEY (inventory_id) REFERENCES inventories(id) ON DELETE CASCADE
+        );
+
+        CREATE TABLE IF NOT EXISTS exit_history (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          equipment_rg TEXT NOT NULL,
+          cdd TEXT NOT NULL DEFAULT '',
+          logomarca TEXT NOT NULL DEFAULT '',
+          modelo TEXT NOT NULL DEFAULT '',
+          etiqueta TEXT NOT NULL DEFAULT '',
+          status_at_exit TEXT NOT NULL DEFAULT '',
+          condicao_at_exit TEXT NOT NULL DEFAULT '',
+          exit_date TEXT NOT NULL,
+          responsible TEXT NOT NULL,
+          reason TEXT NOT NULL,
+          observations TEXT NOT NULL DEFAULT '',
+          snapshot_json TEXT NOT NULL DEFAULT '{}',
+          recorded_by TEXT NOT NULL,
+          created_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS catalogs (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          catalog_type TEXT NOT NULL,
+          name TEXT NOT NULL,
+          color TEXT NOT NULL DEFAULT '#64748B',
+          metadata_json TEXT NOT NULL DEFAULT '{}',
+          sort_order INTEGER NOT NULL DEFAULT 0,
+          is_active INTEGER NOT NULL DEFAULT 1,
+          UNIQUE(catalog_type, name)
+        );
+
+        CREATE TABLE IF NOT EXISTS app_settings (
+          key TEXT PRIMARY KEY,
+          value_json TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS user_preferences (
+          user_id INTEGER NOT NULL,
+          pref_key TEXT NOT NULL,
+          value_json TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          PRIMARY KEY (user_id, pref_key),
+          FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+        );
+
+        CREATE TABLE IF NOT EXISTS backup_history (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          filename TEXT NOT NULL,
+          rel_path TEXT NOT NULL,
+          size_bytes INTEGER NOT NULL DEFAULT 0,
+          backup_type TEXT NOT NULL DEFAULT 'MANUAL',
+          created_by TEXT NOT NULL,
+          created_at TEXT NOT NULL,
+          notes TEXT NOT NULL DEFAULT ''
+        );
+        """
+    )
+
+    eq_cols = {r["name"] for r in conn.execute("PRAGMA table_info(equipments)").fetchall()}
+    if "cliente_nacional" not in eq_cols:
+        conn.execute("ALTER TABLE equipments ADD COLUMN cliente_nacional TEXT NOT NULL DEFAULT ''")
+        if "cliente" in eq_cols and "nacional" in eq_cols:
+            conn.execute(
+                """
+                UPDATE equipments
+                SET cliente_nacional = CASE WHEN COALESCE(cliente, '') != '' THEN cliente ELSE 'Não' END,
+                    canal = CASE WHEN nacional IN ('On', 'Off') THEN nacional ELSE canal END
+                WHERE cliente_nacional = ''
+                """
+            )
+    elif "cliente" in eq_cols and "nacional" in eq_cols:
+        conn.execute(
+            """
+            UPDATE equipments
+            SET cliente_nacional = CASE WHEN COALESCE(cliente, '') != '' THEN cliente ELSE 'Não' END,
+                canal = CASE WHEN nacional IN ('On', 'Off') AND canal IN ('Não', 'Sim', '') THEN nacional ELSE canal END
+            WHERE cliente_nacional = ''
+            """
+        )
+
+    for pref in conn.execute("SELECT user_id, value_json FROM user_preferences WHERE pref_key = 'visible_columns'").fetchall():
+        try:
+            cols = json.loads(pref["value_json"])
+            if isinstance(cols, list) and ("cliente" in cols or "nacional" in cols):
+                mapped = []
+                for c in cols:
+                    nc = "cliente_nacional" if c in ("cliente", "nacional") else c
+                    if nc not in mapped:
+                        mapped.append(nc)
+                conn.execute(
+                    "UPDATE user_preferences SET value_json = ? WHERE user_id = ? AND pref_key = 'visible_columns'",
+                    (json.dumps(mapped), pref["user_id"]),
+                )
+        except Exception:
+            pass
+
+    now = datetime.now(timezone.utc).isoformat()
+    if conn.execute("SELECT COUNT(*) FROM users").fetchone()[0] == 0:
+        defaults = [
+            ("admin", "Administrador TEC", hash_password("tec1234"), "ADMINISTRADOR"),
+            ("supervisor", "Supervisor Oficina", hash_password("sup1234"), "SUPERVISOR"),
+            ("operador", "Operador Estoque", hash_password("op1234"), "OPERADOR"),
+            ("consulta", "Consulta Estoque", hash_password("con1234"), "CONSULTA"),
+        ]
+        for uname, fname, phash, role in defaults:
+            conn.execute(
+                "INSERT INTO users (username, full_name, password_hash, role, is_active, created_at, updated_at) VALUES (?, ?, ?, ?, 1, ?, ?)",
+                (uname, fname, phash, role, now, now),
+            )
+
+    if conn.execute("SELECT COUNT(*) FROM app_settings").fetchone()[0] == 0:
+        conn.execute(
+            "INSERT INTO app_settings VALUES (?, ?, ?)",
+            (
+                "company",
+                json.dumps(
+                    {
+                        "name": "REFRIMAXX - BRASÍLIA · Oficina TEC",
+                        "cnpj": "",
+                        "address": "",
+                        "phone": "",
+                        "logoDataUrl": "",
+                    }
+                ),
+                now,
+            ),
+        )
+        conn.execute(
+            "INSERT INTO app_settings VALUES (?, ?, ?)",
+            (
+                "theme",
+                json.dumps(
+                    {
+                        "mode": "light",
+                        "primary": "#1E40AF",
+                        "secondary": "#0F766E",
+                        "background": "#F4F5F7",
+                        "surface": "#FFFFFF",
+                        "menuBg": "#FFFFFF",
+                        "buttonBg": "#1E40AF",
+                    }
+                ),
+                now,
+            ),
+        )
+        conn.execute(
+            "INSERT INTO app_settings VALUES (?, ?, ?)",
+            (
+                "backup_config",
+                json.dumps({"autoDailyEnabled": True, "autoHour": "23:00", "retentionCount": 14, "lastAutoBackupDate": ""}),
+                now,
+            ),
+        )
+    else:
+        comp_row = conn.execute("SELECT value_json FROM app_settings WHERE key = 'company'").fetchone()
+        if comp_row:
+            try:
+                comp_data = json.loads(comp_row[0])
+                if isinstance(comp_data, dict) and str(comp_data.get("address", "")).strip() == "Brasília / Gama - DF":
+                    comp_data["address"] = ""
+                    conn.execute(
+                        "UPDATE app_settings SET value_json = ?, updated_at = ? WHERE key = 'company'",
+                        (json.dumps(comp_data), now),
+                    )
+            except Exception:
+                pass
+
+    if conn.execute("SELECT COUNT(*) FROM equipments").fetchone()[0] == 0:
+        seed_file = get_bundled_resource_dir() / "server" / "seed_logsmart.json"
+        if seed_file.exists():
+            records = json.loads(seed_file.read_text(encoding="utf-8"))
+            cur = conn.execute(
+                "INSERT INTO import_versions (version_number, filename, stored_path, total_rows, status, summary_json, uploaded_by, created_at, approved_at) VALUES (1, 'relatorioEstoque.pdf (Carga Inicial Oficial)', 'relatorioEstoque_4820efe9.pdf', ?, 'APROVADA', ?, 'Administrador TEC', ?, ?)",
+                (len(records), json.dumps({"novos": len(records), "ausentes": 0, "alterados": 0}), now, now),
+            )
+            ver_id = cur.lastrowid
+            brands, cdds, models = set(), set(), set()
+            for r in records:
+                if r.get("Logomarca"):
+                    brands.add(r["Logomarca"])
+                if r.get("CDD"):
+                    cdds.add(r["CDD"])
+                if r.get("Equipamento"):
+                    models.add(r["Equipamento"])
+                conn.execute(
+                    """
+                    INSERT INTO equipments (
+                      rg, cdd, logomarca, modelo, etiqueta, status, condicao, sta, data_estoque, hu,
+                      contrato, nf, os, descricao, endereco, quantidade, reservado, saldo, data_fabricacao,
+                      patrimonio, voltagem, legenda, cliente_nacional, canal, conectividade,
+                      logsmart_raw_json, source_version_id, is_active, created_at, updated_at, updated_by
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, 'Carga Inicial PDF')
+                    """,
+                    (
+                        r["RG"], r.get("CDD", ""), r.get("Logomarca", ""), r.get("Equipamento", ""), r.get("Etiqueta", ""),
+                        r.get("Status", "Disponível"), r.get("Condição", ""), r.get("STA", ""), r.get("Data Estoque", ""), r.get("HU", ""),
+                        r.get("Contrato", ""), r.get("NF", ""), r.get("OS", ""), r.get("Descrição", ""), r.get("Endereco", ""),
+                        float(r.get("Quantidade", 1)), float(r.get("Reservado", 0)), float(r.get("Saldo", 1)), r.get("Data Fabricação", ""),
+                        r.get("Patrimonio", ""), r.get("Voltagem", ""), r.get("Legenda", ""), r.get("Cliente Nacional", r.get("Cliente", "")),
+                        r.get("Canal", ""), r.get("Conectividade", ""), json.dumps(r), ver_id, now, now,
+                    ),
+                )
+            for b in sorted(brands):
+                conn.execute("INSERT OR IGNORE INTO catalogs (catalog_type, name, color) VALUES ('MARCA', ?, '#334155')", (b,))
+            for c in sorted(cdds):
+                conn.execute("INSERT OR IGNORE INTO catalogs (catalog_type, name, color) VALUES ('CDD', ?, '#1E40AF')", (c,))
+            for m in sorted(models):
+                conn.execute("INSERT OR IGNORE INTO catalogs (catalog_type, name, color) VALUES ('MODELO', ?, '#475569')", (m,))
+            for st, col in [
+                ("Disponível", "#15803D"), ("Aguardando OS de Reprocesso", "#D97706"),
+                ("Aguardando Check List", "#0369A1"), ("Reservado", "#6D28D9"),
+                ("BLOQUEADO", "#DC2626"), ("Descartado", "#475569"),
+                ("Laudo Reprovado", "#B91C1C"), ("Aguardando Aprovação de Descarte", "#9A3412"),
+                ("Em manutenção", "#C2410C"), ("Sucata", "#334155"),
+            ]:
+                conn.execute("INSERT OR IGNORE INTO catalogs (catalog_type, name, color) VALUES ('STATUS', ?, ?)", (st, col))
+            for cd, col in [("Liberado", "#15803D"), ("Em manutenção", "#D97706"), ("Bloqueado", "#DC2626"), ("Sucata", "#475569")]:
+                conn.execute("INSERT OR IGNORE INTO catalogs (catalog_type, name, color) VALUES ('CONDICAO', ?, ?)", (cd, col))
+
+    conn.commit()
+    conn.close()
