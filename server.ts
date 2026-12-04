@@ -33,6 +33,7 @@ import {
   ALL_EQUIPMENT_COLUMNS,
   DEFAULT_USER_COLUMNS,
   getDb,
+  syncEquipmentCatalogs,
 } from './server/db.ts';
 import {
   ensureTecDirectories,
@@ -40,7 +41,11 @@ import {
   resolveSafeSubpath,
   writeSystemLog,
 } from './server/paths.ts';
-import { createLogSmartImportVersion, resolveImportDiff } from './server/xlsxDiff.ts';
+import {
+  approveAllImportVersionDiffs,
+  createLogSmartImportVersion,
+  resolveImportDiff,
+} from './server/xlsxDiff.ts';
 
 const AVAILABLE_PORTS = [3000, 5000, 8000, 8080, 8888];
 
@@ -322,6 +327,7 @@ app.get('/api/equipments', authenticateMiddleware, requirePermission('view_stock
   const status = String(req.query.status || '').trim();
   const condicao = String(req.query.condicao || '').trim();
   const logomarca = String(req.query.logomarca || '').trim();
+  const tagFilter = String(req.query.tagFilter || '').trim();
   const scrapOnly = req.query.scrapOnly === '1' || req.query.scrapOnly === 'true';
   const pendingFiscalOnly = req.query.pendingFiscalOnly === '1' || req.query.pendingFiscalOnly === 'true';
   const sortRaw = String(req.query.sort || 'rg');
@@ -335,29 +341,47 @@ app.get('/api/equipments', authenticateMiddleware, requirePermission('view_stock
   const params: unknown[] = [];
 
   if (q) {
-    const like = `%${q}%`;
-    whereParts.push('(e.rg LIKE ? OR e.etiqueta LIKE ? OR e.modelo LIKE ? OR e.logomarca LIKE ? OR e.patrimonio LIKE ? OR e.descricao LIKE ?)');
-    params.push(like, like, like, like, like, like);
+    const normQ = q
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .toLowerCase();
+    const like = `%${normQ}%`;
+    whereParts.push('(NORM_PT(e.rg) LIKE ? OR NORM_PT(e.etiqueta) LIKE ? OR NORM_PT(e.modelo) LIKE ? OR NORM_PT(e.logomarca) LIKE ? OR NORM_PT(e.patrimonio) LIKE ? OR NORM_PT(e.descricao) LIKE ? OR NORM_PT(e.nf) LIKE ? OR NORM_PT(e.os) LIKE ? OR NORM_PT(e.hu) LIKE ? OR NORM_PT(e.tag_comment) LIKE ?)');
+    params.push(like, like, like, like, like, like, like, like, like, like);
   }
   if (cdd && cdd !== 'TODOS') {
-    whereParts.push('e.cdd = ?');
+    whereParts.push('NORM_PT(e.cdd) = NORM_PT(?)');
     params.push(cdd);
   }
   if (status && status !== 'TODOS') {
-    whereParts.push('e.status = ?');
+    whereParts.push('NORM_PT(e.status) = NORM_PT(?)');
     params.push(status);
   }
   if (condicao && condicao !== 'TODOS') {
-    whereParts.push('e.condicao = ?');
-    params.push(condicao);
+    if (condicao === 'SEM_CONDICAO') {
+      whereParts.push("TRIM(COALESCE(e.condicao, '')) = ''");
+    } else {
+      whereParts.push('NORM_PT(e.condicao) = NORM_PT(?)');
+      params.push(condicao);
+    }
   }
   if (logomarca && logomarca !== 'TODOS') {
-    whereParts.push('e.logomarca = ?');
+    whereParts.push('NORM_PT(e.logomarca) = NORM_PT(?)');
     params.push(logomarca);
+  }
+  if (tagFilter && tagFilter !== 'TODOS') {
+    if (tagFilter === 'MARCADOS') {
+      whereParts.push("TRIM(COALESCE(e.tag_type, '')) != ''");
+    } else if (tagFilter === 'SEM_MARCACAO') {
+      whereParts.push("TRIM(COALESCE(e.tag_type, '')) = ''");
+    } else {
+      whereParts.push('e.tag_type = ?');
+      params.push(tagFilter);
+    }
   }
   if (scrapOnly) {
     whereParts.push(
-      "(LOWER(e.status) LIKE '%descart%' OR LOWER(e.status) LIKE '%sucat%' OR LOWER(e.condicao) LIKE '%sucat%')"
+      "(NORM_PT(e.status) LIKE '%descart%' OR NORM_PT(e.status) LIKE '%sucat%' OR NORM_PT(e.condicao) LIKE '%sucat%')"
     );
   }
   if (pendingFiscalOnly) {
@@ -597,6 +621,9 @@ const EDITABLE_EQUIP_FIELDS = [
   'cliente_nacional',
   'canal',
   'conectividade',
+  'tag_type',
+  'tag_comment',
+  'tag_highlight',
 ];
 
 app.put('/api/equipments/:rg', authenticateMiddleware, requirePermission('edit_stock'), (req: AuthenticatedRequest, res) => {
@@ -740,6 +767,98 @@ app.post('/api/equipments/batch-update', authenticateMiddleware, requirePermissi
   broadcastSync('equipments', 'batch_update', rgs.length, req.user!.full_name);
   res.json({ ok: true, count: rgs.length });
 });
+
+// Batch mark / comment / color highlight equipments
+app.post(
+  '/api/equipments/batch-mark',
+  authenticateMiddleware,
+  requireAnyPermission(['edit_stock', 'batch_edit']),
+  (req: AuthenticatedRequest, res) => {
+    const { rgs, tag_type, tag_comment, tag_highlight } = req.body as {
+      rgs?: string[];
+      tag_type?: string;
+      tag_comment?: string;
+      tag_highlight?: boolean | number;
+    };
+    if (!Array.isArray(rgs) || rgs.length === 0) {
+      res.status(400).json({ error: 'Selecione ao menos um equipamento.' });
+      return;
+    }
+
+    const cleanTag = String(tag_type || '').trim();
+    const cleanComment = cleanTag ? String(tag_comment || '').trim() : '';
+    const highlightVal = cleanTag && (tag_highlight === true || tag_highlight === 1) ? 1 : 0;
+    const now = new Date().toISOString();
+    const db = getDb();
+
+    const upd = db.prepare(`
+      UPDATE equipments
+      SET tag_type = ?, tag_comment = ?, tag_highlight = ?, updated_at = ?, updated_by = ?
+      WHERE rg = ?
+    `);
+    const insLog = db.prepare(`
+      INSERT INTO movement_logs (equipment_rg, action_type, summary, details_json, user_id, user_name, created_at)
+      VALUES (?, 'MARCACAO_LOTE', ?, ?, ?, ?, ?)
+    `);
+
+    const tx = db.transaction(() => {
+      for (const rg of rgs) {
+        upd.run(cleanTag, cleanComment, highlightVal, now, req.user!.full_name, rg);
+        insLog.run(
+          rg,
+          cleanTag
+            ? `Marcação aplicada: ${cleanTag}${cleanComment ? ` — ${cleanComment}` : ''}`
+            : 'Marcação removida do equipamento',
+          JSON.stringify({ tag_type: cleanTag, tag_comment: cleanComment, tag_highlight: highlightVal }),
+          req.user!.id,
+          req.user!.full_name,
+          now
+        );
+      }
+    });
+
+    tx();
+    broadcastSync('equipments', 'batch_mark', rgs.length, req.user!.full_name);
+    res.json({ ok: true, count: rgs.length });
+  }
+);
+
+// Batch delete equipments directly from stock dashboard
+app.post(
+  '/api/equipments/batch-delete',
+  authenticateMiddleware,
+  requireAnyPermission(['edit_stock', 'batch_edit']),
+  (req: AuthenticatedRequest, res) => {
+    const { rgs } = req.body as { rgs?: string[] };
+    if (!Array.isArray(rgs) || rgs.length === 0) {
+      res.status(400).json({ error: 'Selecione ao menos um equipamento para excluir.' });
+      return;
+    }
+
+    const db = getDb();
+    const now = new Date().toISOString();
+    const delStmt = db.prepare('DELETE FROM equipments WHERE rg = ?');
+    const logStmt = db.prepare(`
+      INSERT INTO movement_logs (equipment_rg, action_type, summary, details_json, user_id, user_name, created_at)
+      VALUES (?, 'EXCLUSAO_LOTE', 'Equipamento excluído diretamente pelo painel de estoque', '{}', ?, ?, ?)
+    `);
+
+    let deletedCount = 0;
+    const tx = db.transaction(() => {
+      for (const rg of rgs) {
+        const info = delStmt.run(rg);
+        if (info.changes > 0) {
+          deletedCount++;
+          logStmt.run(rg, req.user!.id, req.user!.full_name, now);
+        }
+      }
+    });
+
+    tx();
+    broadcastSync('equipments', 'batch_delete', deletedCount, req.user!.full_name);
+    res.json({ ok: true, deletedCount });
+  }
+);
 
 // Add unlimited observation
 app.post('/api/equipments/:rg/observations', authenticateMiddleware, requirePermission('edit_stock'), (req: AuthenticatedRequest, res) => {
@@ -1069,6 +1188,15 @@ app.delete('/api/fiscal/:id', authenticateMiddleware, requirePermission('manage_
 // Log Smart Imports & Conference
 app.get('/api/imports', authenticateMiddleware, requirePermission('view_stock'), (_req, res) => {
   const db = getDb();
+  const now = new Date().toISOString();
+  // Auto-heal versions that have zero pending diffs but remained EM_CONFERENCIA or PARCIAL
+  db.prepare(`
+    UPDATE import_versions
+    SET status = 'APROVADA', approved_at = COALESCE(approved_at, ?)
+    WHERE status != 'APROVADA'
+      AND (SELECT COUNT(*) FROM import_diffs d WHERE d.version_id = import_versions.id AND d.resolution = 'PENDENTE') = 0
+  `).run(now);
+
   const versions = db
     .prepare(`
       SELECT v.*,
@@ -1169,6 +1297,21 @@ app.post('/api/imports/:versionId/batch-resolve', authenticateMiddleware, requir
 
   broadcastSync('imports', 'batch_resolve', versionId, req.user!.full_name);
   res.json({ ok: true, count: ids.length });
+});
+
+app.post('/api/imports/:versionId/approve-all', authenticateMiddleware, requirePermission('approve_import'), (req: AuthenticatedRequest, res) => {
+  const versionId = Number(req.params.versionId);
+  const { absentAction } = (req.body || {}) as { absentAction?: 'MANTER_CADASTRO' | 'CONFIRMAR_SAIDA' };
+  const resolvedCount = approveAllImportVersionDiffs(
+    getDb(),
+    versionId,
+    absentAction === 'CONFIRMAR_SAIDA' ? 'CONFIRMAR_SAIDA' : 'MANTER_CADASTRO',
+    req.user!.id,
+    req.user!.full_name
+  );
+  broadcastSync('imports', 'approve_all', versionId, req.user!.full_name);
+  broadcastSync('equipments', 'import_approve', versionId, req.user!.full_name);
+  res.json({ ok: true, resolvedCount });
 });
 
 // Inventory module (Semanal / Trimestral / Especial)
@@ -1588,9 +1731,20 @@ app.post('/api/exits/:id/restore', authenticateMiddleware, requirePermission('re
 
 // Catalogs (Status, Condição, Marca, CDD, Modelo, Campos Personalizados)
 app.get('/api/catalogs', authenticateMiddleware, (_req, res) => {
-  const catalogs = getDb()
+  const db = getDb();
+  syncEquipmentCatalogs(db);
+  const rawCatalogs = db
     .prepare('SELECT * FROM catalogs WHERE is_active = 1 ORDER BY catalog_type ASC, sort_order ASC, name ASC')
-    .all();
+    .all() as Array<{ catalog_type: string; name: string }>;
+
+  const seen = new Set<string>();
+  const catalogs = rawCatalogs.filter((c) => {
+    const key = `${c.catalog_type}:${String(c.name || '').trim().toLowerCase()}`;
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+
   res.json({ catalogs });
 });
 
@@ -1922,18 +2076,14 @@ app.put('/api/system/paths', authenticateMiddleware, requireAdmin, (req, res) =>
 // Download complete Windows Python FastAPI + GitHub EXE kit (ADM only)
 app.get('/api/system/download-windows-kit', authenticateMiddleware, requireAdmin, (_req, res) => {
   const zip = new AdmZip();
-  const foldersToInclude = ['src', 'python_server', 'windows_scripts', 'docs', '.github'];
+  const foldersToInclude = ['src', 'public', 'python_server', 'windows_scripts', 'docs', '.github', 'server'];
   for (const folder of foldersToInclude) {
     const abs = path.resolve(process.cwd(), folder);
     if (fs.existsSync(abs)) {
       zip.addLocalFolder(abs, folder, (filename) => !filename.includes('__pycache__') && !filename.endsWith('.pyc'));
     }
   }
-  const seedFile = path.resolve(process.cwd(), 'server', 'seed_logsmart.json');
-  if (fs.existsSync(seedFile)) {
-    zip.addLocalFile(seedFile, 'server');
-  }
-  const rootFiles = ['package.json', 'index.html', 'vite.config.ts', 'tsconfig.json', '.gitignore', '.env.example', 'metadata.json', 'README.md'];
+  const rootFiles = ['package.json', 'server.ts', 'index.html', 'vite.config.ts', 'tsconfig.json', '.gitignore', '.env.example', 'metadata.json', 'README.md'];
   for (const rf of rootFiles) {
     const abs = path.resolve(process.cwd(), rf);
     if (fs.existsSync(abs)) {

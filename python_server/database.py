@@ -1,5 +1,6 @@
 import json
 import sqlite3
+import unicodedata
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -15,6 +16,13 @@ ALL_EQUIPMENT_COLUMNS = [
 ]
 
 
+def norm_pt_sql(value) -> str:
+    if value is None:
+        return ""
+    s = unicodedata.normalize("NFD", str(value).strip())
+    return "".join(ch for ch in s if unicodedata.category(ch) != "Mn").lower()
+
+
 def get_db_path() -> Path:
     paths = ensure_tec_directories()
     return Path(paths["banco_de_dados"]) / "tec_estoque.db"
@@ -23,6 +31,7 @@ def get_db_path() -> Path:
 def get_connection() -> sqlite3.Connection:
     conn = sqlite3.connect(str(get_db_path()), check_same_thread=False)
     conn.row_factory = sqlite3.Row
+    conn.create_function("NORM_PT", 1, norm_pt_sql)
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA foreign_keys=ON")
     return conn
@@ -85,6 +94,9 @@ def init_db() -> None:
           custom_fields_json TEXT NOT NULL DEFAULT '{}',
           source_version_id INTEGER,
           is_active INTEGER NOT NULL DEFAULT 1,
+          tag_type TEXT NOT NULL DEFAULT '',
+          tag_comment TEXT NOT NULL DEFAULT '',
+          tag_highlight INTEGER NOT NULL DEFAULT 0,
           created_at TEXT NOT NULL,
           updated_at TEXT NOT NULL,
           updated_by TEXT NOT NULL DEFAULT 'Sistema'
@@ -277,6 +289,14 @@ def init_db() -> None:
             """
         )
 
+    if "tag_type" not in eq_cols:
+        conn.execute("ALTER TABLE equipments ADD COLUMN tag_type TEXT NOT NULL DEFAULT ''")
+    if "tag_comment" not in eq_cols:
+        conn.execute("ALTER TABLE equipments ADD COLUMN tag_comment TEXT NOT NULL DEFAULT ''")
+    if "tag_highlight" not in eq_cols:
+        conn.execute("ALTER TABLE equipments ADD COLUMN tag_highlight INTEGER NOT NULL DEFAULT 0")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_equipments_tag_type ON equipments(tag_type)")
+
     for pref in conn.execute("SELECT user_id, value_json FROM user_preferences WHERE pref_key = 'visible_columns'").fetchall():
         try:
             cols = json.loads(pref["value_json"])
@@ -413,8 +433,65 @@ def init_db() -> None:
                 ("Em manutenção", "#C2410C"), ("Sucata", "#334155"),
             ]:
                 conn.execute("INSERT OR IGNORE INTO catalogs (catalog_type, name, color) VALUES ('STATUS', ?, ?)", (st, col))
-            for cd, col in [("Liberado", "#15803D"), ("Em manutenção", "#D97706"), ("Bloqueado", "#DC2626"), ("Sucata", "#475569")]:
+            for cd, col in [
+                ("Liberado", "#15803D"),
+                ("Em manutenção", "#D97706"),
+                ("Retrabalhado", "#0369A1"),
+                ("Retido Hub", "#7C3AED"),
+                ("Descarte", "#475569"),
+                ("Bloqueado", "#DC2626"),
+                ("Novo", "#059669"),
+                ("Sucata", "#334155"),
+            ]:
                 conn.execute("INSERT OR IGNORE INTO catalogs (catalog_type, name, color) VALUES ('CONDICAO', ?, ?)", (cd, col))
 
+    sync_equipment_catalogs(conn)
     conn.commit()
     conn.close()
+
+
+def sync_equipment_catalogs(conn: sqlite3.Connection) -> None:
+    default_conditions = [
+        ("Liberado", "#15803D"),
+        ("Em manutenção", "#D97706"),
+        ("Retrabalhado", "#0369A1"),
+        ("Retido Hub", "#7C3AED"),
+        ("Descarte", "#475569"),
+        ("Bloqueado", "#DC2626"),
+        ("Novo", "#059669"),
+        ("Sucata", "#334155"),
+    ]
+    for name, color in default_conditions:
+        exists = conn.execute(
+            "SELECT id FROM catalogs WHERE catalog_type = 'CONDICAO' AND LOWER(TRIM(name)) = LOWER(TRIM(?))",
+            (name,),
+        ).fetchone()
+        if not exists:
+            conn.execute(
+                "INSERT OR IGNORE INTO catalogs (catalog_type, name, color, metadata_json, sort_order, is_active) VALUES ('CONDICAO', ?, ?, '{}', 99, 1)",
+                (name, color),
+            )
+
+    pairs = [
+        ("condicao", "CONDICAO", "#475569"),
+        ("status", "STATUS", "#475569"),
+        ("cdd", "CDD", "#1E40AF"),
+        ("logomarca", "MARCA", "#334155"),
+        ("modelo", "MODELO", "#475569"),
+    ]
+    for col, ctype, color in pairs:
+        rows = conn.execute(
+            f"SELECT DISTINCT TRIM({col}) as val FROM equipments WHERE is_active = 1 AND TRIM({col}) != ''"
+        ).fetchall()
+        for r in rows:
+            val = r["val"]
+            exists = conn.execute(
+                "SELECT id FROM catalogs WHERE catalog_type = ? AND LOWER(TRIM(name)) = LOWER(TRIM(?))",
+                (ctype, val),
+            ).fetchone()
+            if not exists:
+                conn.execute(
+                    "INSERT OR IGNORE INTO catalogs (catalog_type, name, color, metadata_json, sort_order, is_active) VALUES (?, ?, ?, '{}', 99, 1)",
+                    (ctype, val, color),
+                )
+

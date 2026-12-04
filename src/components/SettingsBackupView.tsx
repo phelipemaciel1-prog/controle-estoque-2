@@ -10,6 +10,7 @@ import {
   RotateCcw,
   Save,
   Shield,
+  SlidersHorizontal,
   Trash2,
   Upload,
   UserCheck,
@@ -56,6 +57,55 @@ interface NetworkInfo {
   paths: Record<string, string>;
 }
 
+const PERMISSION_META: Array<{ key: PermissionKey; label: string; group: string }> = [
+  { key: 'view_stock', label: 'Visualizar painel de estoque', group: 'Estoque & Edição' },
+  { key: 'edit_stock', label: 'Editar equipamentos, marcações e excluir', group: 'Estoque & Edição' },
+  { key: 'batch_edit', label: 'Edição, marcação e exclusão em lote', group: 'Estoque & Edição' },
+  { key: 'export_reports', label: 'Exportar relatórios e PDFs', group: 'Estoque & Edição' },
+  { key: 'import_logsmart', label: 'Importar planilhas Log Smart (.xlsx/.xls/.csv)', group: 'Importação & Inventário' },
+  { key: 'approve_import', label: 'Aprovar conferência e baixas de importação', group: 'Importação & Inventário' },
+  { key: 'run_inventory', label: 'Executar inventários e leituras (Scanner/OCR)', group: 'Importação & Inventário' },
+  { key: 'approve_inventory', label: 'Concluir e aprovar conferência de inventário', group: 'Importação & Inventário' },
+  { key: 'manage_attachments', label: 'Enviar e gerenciar anexos/fotos', group: 'Fiscal, Sucata & Saída' },
+  { key: 'manage_fiscal', label: 'Gerenciar notas fiscais (Retorno/Armazenagem)', group: 'Fiscal, Sucata & Saída' },
+  { key: 'manage_scrap', label: 'Gerenciar sucata / descarte', group: 'Fiscal, Sucata & Saída' },
+  { key: 'record_exit', label: 'Registrar saída definitiva de equipamentos', group: 'Fiscal, Sucata & Saída' },
+  { key: 'manage_backups', label: 'Gerar e restaurar backups (.zip)', group: 'Administração & Sistema' },
+  { key: 'manage_settings', label: 'Alterar empresa, tema, catálogos e porta/rede', group: 'Administração & Sistema' },
+  { key: 'manage_users', label: 'Criar usuários e editar autorizações individuais', group: 'Administração & Sistema' },
+  { key: 'reset_user_passwords', label: 'Redefinir senhas de outros usuários', group: 'Administração & Sistema' },
+];
+
+const DEFAULT_ROLE_PERMISSIONS: Record<UserRole, PermissionKey[]> = {
+  ADMINISTRADOR: PERMISSION_META.map((p) => p.key),
+  SUPERVISOR: [
+    'view_stock',
+    'edit_stock',
+    'batch_edit',
+    'import_logsmart',
+    'approve_import',
+    'manage_attachments',
+    'manage_fiscal',
+    'manage_scrap',
+    'run_inventory',
+    'approve_inventory',
+    'record_exit',
+    'export_reports',
+    'manage_backups',
+    'reset_user_passwords',
+  ],
+  OPERADOR: [
+    'view_stock',
+    'edit_stock',
+    'manage_attachments',
+    'manage_fiscal',
+    'manage_scrap',
+    'run_inventory',
+    'export_reports',
+  ],
+  CONSULTA: ['view_stock', 'export_reports'],
+};
+
 export const SettingsBackupView: React.FC<SettingsBackupViewProps> = ({
   user,
   company,
@@ -78,12 +128,24 @@ export const SettingsBackupView: React.FC<SettingsBackupViewProps> = ({
 
   // Users & Password reset
   const [users, setUsers] = useState<ManagedUser[]>([]);
+  const [roleDefaultsMap, setRoleDefaultsMap] = useState<Record<UserRole, PermissionKey[]>>(DEFAULT_ROLE_PERMISSIONS);
   const [newUser, setNewUser] = useState({
     username: '',
     full_name: '',
     password: '',
     role: 'OPERADOR' as UserRole,
   });
+  const [newUserPermissions, setNewUserPermissions] = useState<PermissionKey[]>(DEFAULT_ROLE_PERMISSIONS.OPERADOR);
+  const [newPermsCustomized, setNewPermsCustomized] = useState(false);
+  const [newPermsExpanded, setNewPermsExpanded] = useState(true);
+  const [editUserTarget, setEditUserTarget] = useState<ManagedUser | null>(null);
+  const [editUserForm, setEditUserForm] = useState<{
+    full_name: string;
+    role: UserRole;
+    permissions: PermissionKey[];
+  }>({ full_name: '', role: 'OPERADOR', permissions: [] });
+  const [editUserLoading, setEditUserLoading] = useState(false);
+  const [editUserError, setEditUserError] = useState('');
   const [passwordTarget, setPasswordTarget] = useState<ManagedUser | null>(null);
   const [newPassword, setNewPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
@@ -135,8 +197,14 @@ export const SettingsBackupView: React.FC<SettingsBackupViewProps> = ({
 
     if (canResetPasswords) {
       try {
-        const uRes = await apiFetch<{ users: ManagedUser[] }>('/api/users');
+        const uRes = await apiFetch<{
+          users: ManagedUser[];
+          roleDefaults?: Record<UserRole, PermissionKey[]>;
+        }>('/api/users');
         setUsers(uRes.users);
+        if (uRes.roleDefaults) {
+          setRoleDefaultsMap(uRes.roleDefaults);
+        }
       } catch {
         // ignore
       }
@@ -194,11 +262,84 @@ export const SettingsBackupView: React.FC<SettingsBackupViewProps> = ({
     e.preventDefault();
     setErrorMsg('');
     try {
-      await apiFetch('/api/users', { method: 'POST', body: JSON.stringify(newUser) });
+      await apiFetch('/api/users', {
+        method: 'POST',
+        body: JSON.stringify({ ...newUser, permissions: newUserPermissions }),
+      });
       setNewUser({ username: '', full_name: '', password: '', role: 'OPERADOR' });
+      setNewUserPermissions([...(roleDefaultsMap.OPERADOR || DEFAULT_ROLE_PERMISSIONS.OPERADOR)]);
+      setNewPermsCustomized(false);
+      setSaveFeedback('Usuário criado com as autorizações selecionadas.');
       await loadAuxData();
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Erro ao criar usuário.');
+    }
+  };
+
+  const handleNewUserRoleChange = (nextRole: UserRole) => {
+    setNewUser((p) => ({ ...p, role: nextRole }));
+    if (!newPermsCustomized) {
+      setNewUserPermissions([...(roleDefaultsMap[nextRole] || DEFAULT_ROLE_PERMISSIONS[nextRole])]);
+    }
+  };
+
+  const toggleNewUserPerm = (perm: PermissionKey) => {
+    setNewPermsCustomized(true);
+    setNewUserPermissions((prev) =>
+      prev.includes(perm) ? prev.filter((p) => p !== perm) : [...prev, perm]
+    );
+  };
+
+  const openEditUserModal = (u: ManagedUser) => {
+    setEditUserTarget(u);
+    setEditUserForm({
+      full_name: u.full_name,
+      role: u.role,
+      permissions: [...u.permissions],
+    });
+    setEditUserError('');
+  };
+
+  const toggleEditUserPerm = (perm: PermissionKey) => {
+    setEditUserForm((prev) => ({
+      ...prev,
+      permissions: prev.permissions.includes(perm)
+        ? prev.permissions.filter((p) => p !== perm)
+        : [...prev.permissions, perm],
+    }));
+  };
+
+  const handleSaveEditUser = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editUserTarget) return;
+    setEditUserError('');
+    if (!editUserForm.full_name.trim()) {
+      setEditUserError('Informe o nome completo do usuário.');
+      return;
+    }
+    setEditUserLoading(true);
+    try {
+      await apiFetch(`/api/users/${editUserTarget.id}`, {
+        method: 'PUT',
+        body: JSON.stringify({
+          full_name: editUserForm.full_name.trim(),
+          role: editUserForm.role,
+          permissions: editUserForm.permissions,
+        }),
+      });
+      setSaveFeedback(
+        `Autorizações e perfil de ${editUserForm.full_name.trim()} (@${editUserTarget.username}) atualizados (${editUserForm.permissions.length} permissões).`
+      );
+      const editedSelf = editUserTarget.id === user.id;
+      setEditUserTarget(null);
+      await loadAuxData();
+      if (editedSelf) {
+        onRefreshAll();
+      }
+    } catch (err) {
+      setEditUserError(err instanceof Error ? err.message : 'Erro ao atualizar usuário.');
+    } finally {
+      setEditUserLoading(false);
     }
   };
 
@@ -549,46 +690,128 @@ export const SettingsBackupView: React.FC<SettingsBackupViewProps> = ({
           ) : (
             <>
               {canUsers ? (
-                <form onSubmit={handleCreateUser} className="grid grid-cols-1 sm:grid-cols-5 gap-2 text-xs">
-                  <input
-                    required
-                    value={newUser.username}
-                    onChange={(e) => setNewUser((p) => ({ ...p, username: e.target.value }))}
-                    placeholder="Usuário (login)"
-                    className="px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800"
-                  />
-                  <input
-                    required
-                    value={newUser.full_name}
-                    onChange={(e) => setNewUser((p) => ({ ...p, full_name: e.target.value }))}
-                    placeholder="Nome completo"
-                    className="px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800"
-                  />
-                  <input
-                    required
-                    type="password"
-                    value={newUser.password}
-                    onChange={(e) => setNewUser((p) => ({ ...p, password: e.target.value }))}
-                    placeholder="Senha (mín. 4)"
-                    className="px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800"
-                  />
-                  <select
-                    value={newUser.role}
-                    onChange={(e) => setNewUser((p) => ({ ...p, role: e.target.value as UserRole }))}
-                    className="px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800"
-                  >
-                    <option value="OPERADOR">OPERADOR</option>
-                    <option value="SUPERVISOR">SUPERVISOR</option>
-                    <option value="CONSULTA">CONSULTA</option>
-                    <option value="ADMINISTRADOR">ADMINISTRADOR</option>
-                  </select>
-                  <button
-                    type="submit"
-                    className="px-3 py-2 font-medium text-white rounded-lg"
-                    style={{ backgroundColor: 'var(--tec-button-bg)' }}
-                  >
-                    Criar Usuário
-                  </button>
+                <form onSubmit={handleCreateUser} className="space-y-3 text-xs border border-slate-200 dark:border-slate-800 rounded-xl p-4 bg-slate-50/70 dark:bg-slate-800/30">
+                  <div className="font-semibold text-sm text-slate-800 dark:text-slate-100">
+                    Cadastrar Novo Usuário
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-5 gap-2">
+                    <input
+                      required
+                      value={newUser.username}
+                      onChange={(e) => setNewUser((p) => ({ ...p, username: e.target.value }))}
+                      placeholder="Usuário (login)"
+                      className="px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800"
+                    />
+                    <input
+                      required
+                      value={newUser.full_name}
+                      onChange={(e) => setNewUser((p) => ({ ...p, full_name: e.target.value }))}
+                      placeholder="Nome completo"
+                      className="px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800"
+                    />
+                    <input
+                      required
+                      type="password"
+                      value={newUser.password}
+                      onChange={(e) => setNewUser((p) => ({ ...p, password: e.target.value }))}
+                      placeholder="Senha (mín. 4)"
+                      className="px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800"
+                    />
+                    <select
+                      value={newUser.role}
+                      onChange={(e) => handleNewUserRoleChange(e.target.value as UserRole)}
+                      className="px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800"
+                    >
+                      <option value="OPERADOR">OPERADOR</option>
+                      <option value="SUPERVISOR">SUPERVISOR</option>
+                      <option value="CONSULTA">CONSULTA</option>
+                      {isAdmin && <option value="ADMINISTRADOR">ADMINISTRADOR</option>}
+                    </select>
+                    <button
+                      type="submit"
+                      className="px-3 py-2 font-medium text-white rounded-lg"
+                      style={{ backgroundColor: 'var(--tec-button-bg)' }}
+                    >
+                      Criar Usuário
+                    </button>
+                  </div>
+
+                  {/* Seleção individual de autorizações na criação */}
+                  <div className="pt-2 border-t border-slate-200 dark:border-slate-700 space-y-2">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setNewPermsExpanded((v) => !v)}
+                        className="inline-flex items-center gap-1.5 font-semibold text-blue-700 dark:text-blue-300 hover:underline"
+                      >
+                        <SlidersHorizontal className="w-3.5 h-3.5" />
+                        Autorizações individuais ({newUserPermissions.length} de {PERMISSION_META.length} selecionadas)
+                      </button>
+                      <div className="flex flex-wrap gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setNewPermsCustomized(false);
+                            setNewUserPermissions([
+                              ...(roleDefaultsMap[newUser.role] || DEFAULT_ROLE_PERMISSIONS[newUser.role]),
+                            ]);
+                          }}
+                          className="px-2 py-1 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-100"
+                        >
+                          Padrão ({newUser.role})
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setNewPermsCustomized(true);
+                            setNewUserPermissions(PERMISSION_META.map((p) => p.key));
+                          }}
+                          className="px-2 py-1 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-100"
+                        >
+                          Marcar todas
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setNewPermsCustomized(true);
+                            setNewUserPermissions([]);
+                          }}
+                          className="px-2 py-1 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-100"
+                        >
+                          Limpar todas
+                        </button>
+                      </div>
+                    </div>
+
+                    {newPermsExpanded && (
+                      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2 pt-1">
+                        {PERMISSION_META.map((perm) => {
+                          const checked = newUserPermissions.includes(perm.key);
+                          return (
+                            <label
+                              key={perm.key}
+                              className={`flex items-start gap-2 p-2 rounded-lg border cursor-pointer transition-colors ${
+                                checked
+                                  ? 'border-blue-400 bg-blue-50/70 dark:bg-blue-950/30 dark:border-blue-800'
+                                  : 'border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900'
+                              }`}
+                            >
+                              <input
+                                type="checkbox"
+                                checked={checked}
+                                onChange={() => toggleNewUserPerm(perm.key)}
+                                className="mt-0.5 rounded accent-blue-600"
+                              />
+                              <span className="leading-tight">
+                                <span className="block font-medium text-slate-800 dark:text-slate-100">{perm.label}</span>
+                                <span className="block text-[10px] text-slate-500">{perm.group}</span>
+                              </span>
+                            </label>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
                 </form>
               ) : (
                 <div className="p-3 rounded-lg bg-blue-50 dark:bg-blue-950/30 border border-blue-200 dark:border-blue-900 text-xs text-blue-800 dark:text-blue-200">
@@ -600,6 +823,8 @@ export const SettingsBackupView: React.FC<SettingsBackupViewProps> = ({
                 {users.map((u) => {
                   const canEditThisPassword =
                     user.role === 'ADMINISTRADOR' || (canResetPasswords && u.role !== 'ADMINISTRADOR');
+                  const canEditThisUserPerms =
+                    canUsers && (user.role === 'ADMINISTRADOR' || u.role !== 'ADMINISTRADOR');
                   return (
                     <div key={u.id} className="p-3 flex flex-wrap items-center justify-between gap-2 text-xs">
                       <div>
@@ -610,6 +835,16 @@ export const SettingsBackupView: React.FC<SettingsBackupViewProps> = ({
                         </div>
                       </div>
                       <div className="flex flex-wrap items-center gap-2">
+                        {canEditThisUserPerms && (
+                          <button
+                            type="button"
+                            onClick={() => openEditUserModal(u)}
+                            className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg border border-indigo-300 dark:border-indigo-800 text-indigo-700 dark:text-indigo-300 hover:bg-indigo-50 dark:hover:bg-indigo-950/40 font-medium"
+                          >
+                            <SlidersHorizontal className="w-3.5 h-3.5" />
+                            Editar / Autorizações
+                          </button>
+                        )}
                         {canEditThisPassword && (
                           <button
                             type="button"
@@ -974,6 +1209,155 @@ export const SettingsBackupView: React.FC<SettingsBackupViewProps> = ({
                 style={{ backgroundColor: 'var(--tec-button-bg)' }}
               >
                 {pwLoading ? 'Salvando...' : 'Salvar Nova Senha'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {editUserTarget && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/50 p-4 overflow-y-auto">
+          <form
+            onSubmit={handleSaveEditUser}
+            className="w-full max-w-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 space-y-4 shadow-xl my-8"
+          >
+            <div className="flex items-center justify-between">
+              <div>
+                <h3 className="font-display font-semibold text-base flex items-center gap-2">
+                  <SlidersHorizontal className="w-4 h-4 text-indigo-600" />
+                  Editar Usuário e Autorizações Individuais
+                </h3>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  @{editUserTarget.username} · {editUserForm.permissions.length} de {PERMISSION_META.length} autorizações selecionadas
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setEditUserTarget(null)}
+                className="text-slate-400 hover:text-slate-600"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+              <div>
+                <label className="block font-medium mb-1">Nome Completo</label>
+                <input
+                  type="text"
+                  required
+                  value={editUserForm.full_name}
+                  onChange={(e) => setEditUserForm((p) => ({ ...p, full_name: e.target.value }))}
+                  className="w-full px-3 py-2 text-sm rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800"
+                />
+              </div>
+              <div>
+                <label className="block font-medium mb-1">Perfil Base</label>
+                <select
+                  value={editUserForm.role}
+                  onChange={(e) => setEditUserForm((p) => ({ ...p, role: e.target.value as UserRole }))}
+                  className="w-full px-3 py-2 text-sm rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800"
+                >
+                  <option value="OPERADOR">OPERADOR</option>
+                  <option value="SUPERVISOR">SUPERVISOR</option>
+                  <option value="CONSULTA">CONSULTA</option>
+                  {isAdmin && <option value="ADMINISTRADOR">ADMINISTRADOR</option>}
+                </select>
+              </div>
+            </div>
+
+            <div className="space-y-2 text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="font-semibold text-slate-700 dark:text-slate-200">
+                  Selecione as autorizações uma por uma:
+                </span>
+                <div className="flex flex-wrap gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setEditUserForm((p) => ({
+                        ...p,
+                        permissions: [...(roleDefaultsMap[p.role] || DEFAULT_ROLE_PERMISSIONS[p.role])],
+                      }))
+                    }
+                    className="px-2.5 py-1 rounded border border-slate-300 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800"
+                  >
+                    Aplicar padrão ({editUserForm.role})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setEditUserForm((p) => ({ ...p, permissions: PERMISSION_META.map((m) => m.key) }))
+                    }
+                    className="px-2.5 py-1 rounded border border-slate-300 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800"
+                  >
+                    Marcar todas
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setEditUserForm((p) => ({ ...p, permissions: [] }))}
+                    className="px-2.5 py-1 rounded border border-slate-300 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800"
+                  >
+                    Desmarcar todas
+                  </button>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 max-h-72 overflow-y-auto pr-1">
+                {PERMISSION_META.map((perm) => {
+                  const checked = editUserForm.permissions.includes(perm.key);
+                  return (
+                    <label
+                      key={perm.key}
+                      className={`flex items-start gap-2 p-2.5 rounded-lg border cursor-pointer transition-colors ${
+                        checked
+                          ? 'border-indigo-400 bg-indigo-50/70 dark:bg-indigo-950/30 dark:border-indigo-800'
+                          : 'border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900'
+                      }`}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={checked}
+                        onChange={() => toggleEditUserPerm(perm.key)}
+                        className="mt-0.5 rounded accent-indigo-600"
+                      />
+                      <span className="leading-tight">
+                        <span className="block font-medium text-slate-800 dark:text-slate-100">{perm.label}</span>
+                        <span className="block text-[10px] text-slate-500">{perm.group}</span>
+                      </span>
+                    </label>
+                  );
+                })}
+              </div>
+
+              {editUserForm.role === 'ADMINISTRADOR' && (
+                <div className="p-2.5 rounded-lg bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800 text-amber-800 dark:text-amber-200">
+                  Nota: usuários com perfil <strong>ADMINISTRADOR</strong> possuem acesso administrativo completo por padrão. Para restringir módulos específicos, selecione <strong>SUPERVISOR</strong>, <strong>OPERADOR</strong> ou <strong>CONSULTA</strong> e marque apenas as autorizações desejadas.
+                </div>
+              )}
+
+              {editUserError && (
+                <div className="p-2.5 rounded-lg bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900 text-red-700 dark:text-red-300">
+                  {editUserError}
+                </div>
+              )}
+            </div>
+
+            <div className="flex justify-end gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => setEditUserTarget(null)}
+                className="px-4 py-2 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700"
+              >
+                Cancelar
+              </button>
+              <button
+                type="submit"
+                disabled={editUserLoading}
+                className="px-4 py-2 text-xs font-medium text-white rounded-lg disabled:opacity-60"
+                style={{ backgroundColor: 'var(--tec-button-bg)' }}
+              >
+                {editUserLoading ? 'Salvando...' : 'Salvar Autorizações'}
               </button>
             </div>
           </form>

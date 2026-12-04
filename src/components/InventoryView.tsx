@@ -15,8 +15,17 @@ import {
   StopCircle,
   X,
   Zap,
+  ZoomIn,
+  ZoomOut,
 } from 'lucide-react';
 import { apiFetch } from '../lib/api';
+import {
+  applyCameraZoomConstraint,
+  captureZoomedOcrCanvas,
+  extractRgFocusedText,
+  inspectCameraZoomSupport,
+  type ZoomRange,
+} from '../lib/ocrRg';
 import type { AuthUser, CatalogItem, InventoryScan, InventorySession } from '../types';
 
 interface InventoryViewProps {
@@ -82,6 +91,9 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
   const [ocrBusy, setOcrBusy] = useState(false);
   const [flashMode, setFlashMode] = useState<'OFF' | 'TORCH' | 'AUTO'>('OFF');
   const [torchActive, setTorchActive] = useState(false);
+  const [zoomLevel, setZoomLevel] = useState(1);
+  const [hasHardwareZoom, setHasHardwareZoom] = useState(false);
+  const [zoomRange, setZoomRange] = useState<ZoomRange>({ min: 1, max: 4, step: 0.2 });
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const readerRef = useRef<BrowserMultiFormatReader | null>(null);
@@ -251,6 +263,11 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
       );
       controlsRef.current = controls;
 
+      const zSupport = inspectCameraZoomSupport(videoRef.current);
+      setHasHardwareZoom(zSupport.supported);
+      setZoomRange(zSupport.range);
+      setZoomLevel(zSupport.range.min);
+
       if (flashMode === 'TORCH') {
         await applyTorch(true);
       } else if (flashMode === 'AUTO') {
@@ -263,6 +280,14 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
     } catch (err) {
       setCameraActive(false);
       setScanError(err instanceof Error ? err.message : 'Não foi possível iniciar a câmera.');
+    }
+  };
+
+  const handleZoomChange = async (next: number) => {
+    const clamped = Math.max(zoomRange.min, Math.min(zoomRange.max, Number(next.toFixed(1))));
+    setZoomLevel(clamped);
+    if (cameraActive && hasHardwareZoom) {
+      await applyCameraZoomConstraint(videoRef.current, clamped);
     }
   };
 
@@ -285,6 +310,8 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
     controlsRef.current = null;
     readerRef.current = null;
     setTorchActive(false);
+    setZoomLevel(1);
+    setHasHardwareZoom(false);
     setCameraActive(false);
   }, []);
 
@@ -296,28 +323,21 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
     if (!videoRef.current || !canvasRef.current || !selectedId) return;
     setOcrBusy(true);
     setScanError('');
-    setScanFeedback('Executando OCR na placa...');
+    setScanFeedback('Executando OCR focado em RG/números...');
     try {
       const video = videoRef.current;
       const canvas = canvasRef.current;
-      canvas.width = video.videoWidth || 1280;
-      canvas.height = video.videoHeight || 720;
-      const ctx = canvas.getContext('2d');
-      if (!ctx) throw new Error('Canvas indisponível.');
-      ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+      const digitalFactor = hasHardwareZoom ? 1 : zoomLevel;
+      captureZoomedOcrCanvas(video, canvas, digitalFactor);
 
       const worker = await createWorker('eng');
       const { data } = await worker.recognize(canvas);
       await worker.terminate();
 
-      const rawText = data.text || '';
-      const rgMatch =
-        rawText.match(/\b\d{10,15}-\d\b/) ||
-        rawText.match(/\b[A-Z0-9-]{7,18}\b/i);
-      const extracted = (rgMatch ? rgMatch[0] : rawText.replace(/\s+/g, ' ').trim()).trim();
+      const extracted = extractRgFocusedText(data.text || '');
 
       if (!extracted) {
-        setScanError('Nenhum texto legível encontrado pelo OCR.');
+        setScanError('Nenhum RG ou código numérico legível encontrado pelo OCR (palavras sem números são ignoradas).');
         setScanFeedback('');
       } else {
         setScanCode(extracted);
@@ -526,15 +546,6 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
                           </button>
                           <button
                             type="button"
-                            onClick={captureInventoryOcr}
-                            disabled={ocrBusy}
-                            className="px-3 py-1 bg-emerald-600 rounded text-white font-medium hover:bg-emerald-700 disabled:opacity-50"
-                          >
-                            <Sparkles className="w-3.5 h-3.5 inline mr-1" />
-                            {ocrBusy ? 'Lendo...' : 'Capturar OCR'}
-                          </button>
-                          <button
-                            type="button"
                             onClick={stopInventoryCamera}
                             className="px-3 py-1 bg-slate-700 rounded text-white hover:bg-slate-600"
                           >
@@ -544,9 +555,60 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
                         </div>
                       </div>
                       <div className="relative rounded-lg overflow-hidden bg-black">
-                        <video ref={videoRef} className="w-full max-h-60 object-cover" muted playsInline />
+                        <video
+                          ref={videoRef}
+                          className="w-full max-h-60 object-cover transition-transform duration-150 origin-center"
+                          style={!hasHardwareZoom && zoomLevel > 1 ? { transform: `scale(${zoomLevel})` } : undefined}
+                          muted
+                          playsInline
+                        />
+                        <div className="pointer-events-none absolute inset-0 flex items-center justify-center">
+                          <div className="w-4/5 max-w-xs h-14 border-2 border-emerald-400/70 rounded-lg shadow-[0_0_0_9999px_rgba(0,0,0,0.18)]" />
+                        </div>
                         <canvas ref={canvasRef} className="hidden" />
                       </div>
+                      <div className="flex flex-wrap items-center gap-2 text-xs text-slate-200 bg-slate-800/80 p-2 rounded-lg">
+                        <button
+                          type="button"
+                          onClick={() => handleZoomChange(zoomLevel - 0.5)}
+                          disabled={zoomLevel <= zoomRange.min}
+                          className="inline-flex items-center justify-center w-8 h-8 rounded bg-slate-700 hover:bg-slate-600 disabled:opacity-40"
+                          title="Diminuir zoom"
+                        >
+                          <ZoomOut className="w-3.5 h-3.5" />
+                        </button>
+                        <input
+                          type="range"
+                          min={zoomRange.min}
+                          max={zoomRange.max}
+                          step={zoomRange.step}
+                          value={zoomLevel}
+                          onChange={(e) => handleZoomChange(Number(e.target.value))}
+                          className="flex-1 min-w-[100px] accent-emerald-500 cursor-pointer"
+                          aria-label="Zoom da câmera"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => handleZoomChange(zoomLevel + 0.5)}
+                          disabled={zoomLevel >= zoomRange.max}
+                          className="inline-flex items-center justify-center w-8 h-8 rounded bg-slate-700 hover:bg-slate-600 disabled:opacity-40"
+                          title="Aumentar zoom"
+                        >
+                          <ZoomIn className="w-3.5 h-3.5" />
+                        </button>
+                        <span className="font-mono font-semibold min-w-[70px] text-right">
+                          {zoomLevel.toFixed(1)}x {hasHardwareZoom ? 'Ópt.' : 'Dig.'}
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={captureInventoryOcr}
+                        disabled={ocrBusy}
+                        className="w-full py-2.5 px-4 bg-emerald-600 rounded-lg text-white text-xs font-semibold hover:bg-emerald-700 disabled:opacity-50 flex items-center justify-center gap-2 min-h-[42px]"
+                      >
+                        <Sparkles className="w-4 h-4" />
+                        {ocrBusy ? 'Lendo OCR (Foco em RG)...' : 'Capturar Texto / RG via OCR'}
+                      </button>
                     </div>
                   )}
 

@@ -15,21 +15,23 @@ import {
   Printer,
   Receipt,
   Save,
+  Tag,
   Trash2,
   Upload,
   X,
 } from 'lucide-react';
 import { apiFetch, buildAuthenticatedFileUrl } from '../lib/api';
 import { isBlockedEquipment } from '../lib/columns';
-import type {
-  AttachmentItem,
-  AuthUser,
-  CatalogItem,
-  CompanySettings,
-  Equipment,
-  FiscalRecord,
-  MovementLog,
-  Observation,
+import {
+  EQUIPMENT_TAG_OPTIONS,
+  type AttachmentItem,
+  type AuthUser,
+  type CatalogItem,
+  type CompanySettings,
+  type Equipment,
+  type FiscalRecord,
+  type MovementLog,
+  type Observation,
 } from '../types';
 
 interface EquipmentDetailModalProps {
@@ -145,6 +147,9 @@ export const EquipmentDetailModal: React.FC<EquipmentDetailModalProps> = ({
         cliente_nacional: eq.cliente_nacional || '',
         canal: eq.canal || '',
         conectividade: eq.conectividade || '',
+        tag_type: eq.tag_type || '',
+        tag_comment: eq.tag_comment || '',
+        tag_highlight: eq.tag_highlight === 1 ? '1' : '0',
       });
       try {
         setCustomValues(JSON.parse(eq.custom_fields_json || '{}'));
@@ -172,7 +177,12 @@ export const EquipmentDetailModal: React.FC<EquipmentDetailModalProps> = ({
     try {
       await apiFetch(`/api/equipments/${encodeURIComponent(rg)}`, {
         method: 'PUT',
-        body: JSON.stringify({ ...form, custom_fields: customValues }),
+        body: JSON.stringify({
+          ...form,
+          tag_highlight: form.tag_highlight === '1' && form.tag_type ? 1 : 0,
+          tag_comment: form.tag_type ? form.tag_comment || '' : '',
+          custom_fields: customValues,
+        }),
       });
       setInfoMsg('Alterações salvas no banco do computador.');
       await loadDetail();
@@ -703,6 +713,52 @@ export const EquipmentDetailModal: React.FC<EquipmentDetailModalProps> = ({
                     />
                   </div>
                 ))}
+              </div>
+
+              <div className="p-3.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/30 space-y-3">
+                <div className="text-xs font-semibold flex items-center gap-1.5 text-slate-700 dark:text-slate-200">
+                  <Tag className="w-4 h-4 text-cyan-600" />
+                  Marcação Operacional, Comentário e Destaque Visual
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
+                  <div>
+                    <label className="block font-medium text-slate-500 mb-1">Tipo de Marcação</label>
+                    <select
+                      disabled={!canEdit}
+                      value={form.tag_type || ''}
+                      onChange={(e) => setForm((p) => ({ ...p, tag_type: e.target.value }))}
+                      className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800"
+                    >
+                      <option value="">Sem marcação</option>
+                      {EQUIPMENT_TAG_OPTIONS.map((t) => (
+                        <option key={t.value} value={t.value}>
+                          {t.label}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div className="sm:col-span-2">
+                    <label className="block font-medium text-slate-500 mb-1">Comentário da Marcação</label>
+                    <input
+                      disabled={!canEdit || !form.tag_type}
+                      value={form.tag_comment || ''}
+                      onChange={(e) => setForm((p) => ({ ...p, tag_comment: e.target.value }))}
+                      placeholder="Ex: Saída em contingência, aguardando retorno..."
+                      className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 disabled:opacity-50"
+                    />
+                  </div>
+                </div>
+                {form.tag_type && (
+                  <label className="inline-flex items-center gap-2 text-xs font-medium cursor-pointer">
+                    <input
+                      type="checkbox"
+                      disabled={!canEdit}
+                      checked={form.tag_highlight === '1'}
+                      onChange={(e) => setForm((p) => ({ ...p, tag_highlight: e.target.checked ? '1' : '0' }))}
+                    />
+                    Destacar linha com outra cor no painel de estoque
+                  </label>
+                )}
               </div>
 
               {canEdit && (

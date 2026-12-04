@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type Database from 'better-sqlite3';
 import * as XLSX from 'xlsx';
+import { syncEquipmentCatalogs } from './db.ts';
 import { ensureTecDirectories, writeSystemLog } from './paths.ts';
 
 export interface ParsedLogSmartRow {
@@ -73,10 +74,12 @@ const HEADER_TO_FIELD: Record<string, keyof ParsedLogSmartRow> = {
   sta: 'sta',
   cdd: 'cdd',
   dataestoque: 'data_estoque',
+  dataentradaestoque: 'data_estoque',
   hu: 'hu',
   contrato: 'contrato',
   rg: 'rg',
   nf: 'nf',
+  nflogsmart: 'nf',
   os: 'os',
   equipamento: 'modelo',
   modelo: 'modelo',
@@ -103,32 +106,106 @@ const HEADER_TO_FIELD: Record<string, keyof ParsedLogSmartRow> = {
 function cleanCell(val: unknown): string {
   if (val === null || val === undefined) return '';
   if (val instanceof Date) {
-    return val.toLocaleDateString('pt-BR');
+    if (Number.isNaN(val.getTime())) return '';
+    const d = String(val.getUTCDate()).padStart(2, '0');
+    const m = String(val.getUTCMonth() + 1).padStart(2, '0');
+    const y = val.getUTCFullYear();
+    return `${d}/${m}/${y}`;
   }
-  return String(val).trim();
+  if (typeof val === 'number') {
+    if (!Number.isFinite(val)) return '';
+    if (Number.isInteger(val)) {
+      return val.toLocaleString('en-US', { useGrouping: false, maximumFractionDigits: 0 });
+    }
+    return String(val).replace(/\.0+$/, '');
+  }
+  let s = String(val)
+    .replace(/[\u200B-\u200D\uFEFF\u00A0]/g, ' ')
+    .trim();
+  // Strip Excel leading apostrophe prefix (e.g. '2221927801988-2)
+  while (s.startsWith("'")) {
+    s = s.slice(1).trim();
+  }
+  // Strip trailing .0 from numeric strings like 2221927801988.0
+  if (/^\d+\.0+$/.test(s)) {
+    s = s.replace(/\.0+$/, '');
+  }
+  return s;
+}
+
+function cleanCompareValue(val: unknown): string {
+  return cleanCell(val).replace(/\s+/g, ' ');
+}
+
+function normalizeRgExact(rg: string): string {
+  return cleanCell(rg).replace(/\s+/g, '').toUpperCase();
+}
+
+function normalizeRgLoose(rg: string): string {
+  const alnum = cleanCell(rg).replace(/[^a-zA-Z0-9]/g, '').toUpperCase();
+  const stripped = alnum.replace(/^0+/, '');
+  return stripped || alnum;
 }
 
 function cleanNumber(val: unknown, fallback: number): number {
   if (val === null || val === undefined || val === '') return fallback;
-  const n = Number(String(val).replace(',', '.'));
+  const s = cleanCell(val).replace(',', '.');
+  if (!s) return fallback;
+  const n = Number(s);
   return Number.isFinite(n) ? n : fallback;
 }
 
-export function parseLogSmartBuffer(buffer: Buffer): ParsedLogSmartRow[] {
-  const wb = XLSX.read(buffer, { type: 'buffer', cellDates: true });
+function detectHeaderRowIndex(matrix: unknown[][]): number {
+  const limit = Math.min(25, matrix.length);
+  let fallbackRgRow = -1;
+  for (let i = 0; i < limit; i++) {
+    const row = matrix[i];
+    if (!Array.isArray(row)) continue;
+    let hasRg = false;
+    let knownCount = 0;
+    for (const cell of row) {
+      const key = normalizeHeaderKey(cleanCell(cell));
+      if (!key) continue;
+      if (key === 'rg') hasRg = true;
+      if (HEADER_TO_FIELD[key]) knownCount++;
+    }
+    if (hasRg && knownCount >= 2) return i;
+    if (hasRg && fallbackRgRow < 0) fallbackRgRow = i;
+  }
+  return fallbackRgRow >= 0 ? fallbackRgRow : 0;
+}
+
+export function parseLogSmartBuffer(buffer: Buffer, filename = ''): ParsedLogSmartRow[] {
+  let wb: XLSX.WorkBook;
+  const ext = path.extname(filename).toLowerCase();
+  if (ext === '.csv') {
+    const text = buffer.toString('utf8').replace(/^\uFEFF/, '');
+    wb = XLSX.read(text, { type: 'string', cellDates: true });
+  } else {
+    wb = XLSX.read(buffer, { type: 'buffer', cellDates: true });
+  }
   const sheetName = wb.SheetNames[0];
   if (!sheetName) {
     throw new Error('Planilha sem abas válidas.');
   }
   const sheet = wb.Sheets[sheetName];
-  const rawRows = XLSX.utils.sheet_to_json<Record<string, unknown>>(sheet, { defval: '' });
-  if (rawRows.length === 0) {
-    throw new Error('Planilha vazia.');
+  const matrix = XLSX.utils.sheet_to_json<unknown[]>(sheet, { header: 1, defval: '', raw: true });
+  if (matrix.length < 2) {
+    throw new Error('Planilha vazia ou sem linhas de dados.');
   }
+
+  const headerIdx = detectHeaderRowIndex(matrix);
+  const headerCells = (matrix[headerIdx] || []).map((c, idx) => {
+    const label = cleanCell(c);
+    return label || `col_${idx}`;
+  });
 
   const parsedMap = new Map<string, ParsedLogSmartRow>();
 
-  for (const row of rawRows) {
+  for (let rIdx = headerIdx + 1; rIdx < matrix.length; rIdx++) {
+    const rowArr = matrix[rIdx];
+    if (!Array.isArray(rowArr)) continue;
+
     const item: ParsedLogSmartRow = {
       rg: '',
       cdd: '',
@@ -158,7 +235,9 @@ export function parseLogSmartBuffer(buffer: Buffer): ParsedLogSmartRow[] {
       raw: {},
     };
 
-    for (const [k, v] of Object.entries(row)) {
+    for (let cIdx = 0; cIdx < headerCells.length; cIdx++) {
+      const k = headerCells[cIdx];
+      const v = cIdx < rowArr.length ? rowArr[cIdx] : '';
       const cleanVal = cleanCell(v);
       item.raw[k] = cleanVal;
       const mapped = HEADER_TO_FIELD[normalizeHeaderKey(k)];
@@ -169,8 +248,10 @@ export function parseLogSmartBuffer(buffer: Buffer): ParsedLogSmartRow[] {
       else item[mapped] = cleanVal;
     }
 
-    if (!item.rg) continue;
-    parsedMap.set(item.rg, item);
+    const normRg = cleanCell(item.rg);
+    if (!normRg || normalizeHeaderKey(normRg) === 'rg') continue;
+    item.rg = normRg;
+    parsedMap.set(normRg, item);
   }
 
   const rows = Array.from(parsedMap.values());
@@ -187,7 +268,7 @@ export function createLogSmartImportVersion(
   actorName: string
 ) {
   const paths = ensureTecDirectories();
-  const parsedRows = parseLogSmartBuffer(fileBuffer);
+  const parsedRows = parseLogSmartBuffer(fileBuffer, originalFilename);
   const now = new Date().toISOString();
 
   const lastVersionRow = db
@@ -204,9 +285,22 @@ export function createLogSmartImportVersion(
   const activeRows = db
     .prepare('SELECT * FROM equipments WHERE is_active = 1')
     .all() as Array<Record<string, unknown>>;
-  const activeByRg = new Map<string, Record<string, unknown>>();
+
+  const activeByExactRg = new Map<string, Record<string, unknown>>();
+  const activeByLooseRg = new Map<string, Record<string, unknown> | null>();
+
   for (const eq of activeRows) {
-    activeByRg.set(String(eq.rg), eq);
+    const dbRg = String(eq.rg);
+    activeByExactRg.set(dbRg, eq);
+    activeByExactRg.set(normalizeRgExact(dbRg), eq);
+    const loose = normalizeRgLoose(dbRg);
+    if (loose) {
+      if (activeByLooseRg.has(loose)) {
+        activeByLooseRg.set(loose, null); // ambiguous
+      } else {
+        activeByLooseRg.set(loose, eq);
+      }
+    }
   }
 
   const newRgsSeen = new Set<string>();
@@ -231,10 +325,20 @@ export function createLogSmartImportVersion(
   let countSemMudanca = 0;
 
   for (const incoming of parsedRows) {
-    newRgsSeen.add(incoming.rg);
-    const existing = activeByRg.get(incoming.rg);
+    let existing =
+      activeByExactRg.get(incoming.rg) ||
+      activeByExactRg.get(normalizeRgExact(incoming.rg)) ||
+      undefined;
 
     if (!existing) {
+      const looseCandidate = activeByLooseRg.get(normalizeRgLoose(incoming.rg));
+      if (looseCandidate) {
+        existing = looseCandidate;
+      }
+    }
+
+    if (!existing) {
+      newRgsSeen.add(incoming.rg);
       countNovos++;
       diffsToInsert.push({
         rg: incoming.rg,
@@ -245,6 +349,9 @@ export function createLogSmartImportVersion(
       });
       continue;
     }
+
+    const canonicalRg = String(existing.rg);
+    newRgsSeen.add(canonicalRg);
 
     let previousRaw: Record<string, unknown> = {};
     try {
@@ -278,11 +385,11 @@ export function createLogSmartImportVersion(
       );
       const prevRawVal = rawKeyMatch ? previousRaw[rawKeyMatch] : currentVal;
 
-      const strIncoming = String(incomingVal ?? '').trim();
-      const strPrevRaw = String(prevRawVal ?? '').trim();
-      const strCurrent = String(currentVal ?? '').trim();
+      const strIncoming = cleanCompareValue(incomingVal);
+      const strPrevRaw = cleanCompareValue(prevRawVal);
+      const strCurrent = cleanCompareValue(currentVal);
 
-      if (strIncoming !== strPrevRaw || strIncoming !== strCurrent) {
+      if (strIncoming !== strPrevRaw && strIncoming !== strCurrent) {
         changedFields.push({
           field,
           label,
@@ -297,25 +404,26 @@ export function createLogSmartImportVersion(
     if (changedFields.length > 0) {
       countAlterados++;
       diffsToInsert.push({
-        rg: incoming.rg,
+        rg: canonicalRg,
         diff_type: 'ALTERADO',
         changed_fields: changedFields,
         previous_data: existing,
-        new_data: incoming as unknown as Record<string, unknown>,
+        new_data: { ...incoming, rg: canonicalRg } as unknown as Record<string, unknown>,
       });
     } else {
       countSemMudanca++;
     }
   }
 
-  for (const [rg, existing] of activeByRg.entries()) {
-    if (!newRgsSeen.has(rg)) {
+  for (const eq of activeRows) {
+    const dbRg = String(eq.rg);
+    if (!newRgsSeen.has(dbRg)) {
       countAusentes++;
       diffsToInsert.push({
-        rg,
+        rg: dbRg,
         diff_type: 'AUSENTE',
         changed_fields: [],
-        previous_data: existing,
+        previous_data: eq,
         new_data: {},
       });
     }
@@ -496,17 +604,6 @@ export function resolveImportDiff(
           );
         }
 
-        // Add catalogs if needed
-        if (newData.logomarca) {
-          db.prepare("INSERT OR IGNORE INTO catalogs (catalog_type, name, color) VALUES ('MARCA', ?, '#334155')").run(newData.logomarca);
-        }
-        if (newData.cdd) {
-          db.prepare("INSERT OR IGNORE INTO catalogs (catalog_type, name, color) VALUES ('CDD', ?, '#1E40AF')").run(newData.cdd);
-        }
-        if (newData.modelo) {
-          db.prepare("INSERT OR IGNORE INTO catalogs (catalog_type, name, color) VALUES ('MODELO', ?, '#475569')").run(newData.modelo);
-        }
-
         db.prepare(`
           INSERT INTO movement_logs (equipment_rg, action_type, summary, details_json, user_id, user_name, created_at)
           VALUES (?, 'IMPORTACAO_NOVO', 'Equipamento cadastrado via conferência de importação Log Smart', ?, ?, ?, ?)
@@ -631,4 +728,31 @@ export function resolveImportDiff(
   });
 
   runTx();
+  syncEquipmentCatalogs(db);
+}
+
+export function approveAllImportVersionDiffs(
+  db: Database.Database,
+  versionId: number,
+  absentAction: 'MANTER_CADASTRO' | 'CONFIRMAR_SAIDA',
+  actorId: number | null,
+  actorName: string
+): number {
+  const pendingDiffs = db
+    .prepare("SELECT id, diff_type FROM import_diffs WHERE version_id = ? AND resolution = 'PENDENTE'")
+    .all(versionId) as Array<{ id: number; diff_type: string }>;
+
+  for (const d of pendingDiffs) {
+    const res =
+      d.diff_type === 'AUSENTE' ? absentAction : 'ACEITAR';
+    resolveImportDiff(db, d.id, res, actorId, actorName);
+  }
+
+  const now = new Date().toISOString();
+  db.prepare("UPDATE import_versions SET status = 'APROVADA', approved_at = COALESCE(approved_at, ?) WHERE id = ?").run(
+    now,
+    versionId
+  );
+
+  return pendingDiffs.length;
 }

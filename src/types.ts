@@ -69,7 +69,38 @@ export interface Equipment {
   nf_retorno_num?: string | null;
   nf_armazenagem_status?: string | null;
   nf_armazenagem_num?: string | null;
+  tag_type?: string;
+  tag_comment?: string;
+  tag_highlight?: number;
 }
+
+export type EquipmentTagType = '' | 'SAIDA_CONTINGENCIA' | 'OUTRAS_SAIDAS' | 'EM_ANALISE';
+
+export const EQUIPMENT_TAG_OPTIONS: Array<{
+  value: Exclude<EquipmentTagType, ''>;
+  label: string;
+  rowClass: string;
+  badgeClass: string;
+}> = [
+  {
+    value: 'SAIDA_CONTINGENCIA',
+    label: 'Saída em Contingência',
+    rowClass: 'bg-amber-100/80 dark:bg-amber-900/35 hover:bg-amber-200/70 dark:hover:bg-amber-900/50 border-l-4 border-l-amber-500',
+    badgeClass: 'bg-amber-100 text-amber-900 border-amber-300 dark:bg-amber-950/60 dark:text-amber-200 dark:border-amber-700',
+  },
+  {
+    value: 'OUTRAS_SAIDAS',
+    label: 'Outras Saídas',
+    rowClass: 'bg-purple-100/80 dark:bg-purple-900/35 hover:bg-purple-200/70 dark:hover:bg-purple-900/50 border-l-4 border-l-purple-500',
+    badgeClass: 'bg-purple-100 text-purple-900 border-purple-300 dark:bg-purple-950/60 dark:text-purple-200 dark:border-purple-700',
+  },
+  {
+    value: 'EM_ANALISE',
+    label: 'Em Análise',
+    rowClass: 'bg-cyan-100/80 dark:bg-cyan-900/35 hover:bg-cyan-200/70 dark:hover:bg-cyan-900/50 border-l-4 border-l-cyan-500',
+    badgeClass: 'bg-cyan-100 text-cyan-900 border-cyan-300 dark:bg-cyan-950/60 dark:text-cyan-200 dark:border-cyan-700',
+  },
+];
 
 export interface Observation {
   id: number;

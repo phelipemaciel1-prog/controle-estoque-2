@@ -11,9 +11,18 @@ import {
   Sparkles,
   StopCircle,
   Zap,
+  ZoomIn,
+  ZoomOut,
 } from 'lucide-react';
 import { createWorker } from 'tesseract.js';
 import { apiFetch } from '../lib/api';
+import {
+  applyCameraZoomConstraint,
+  captureZoomedOcrCanvas,
+  extractRgFocusedText,
+  inspectCameraZoomSupport,
+  type ZoomRange,
+} from '../lib/ocrRg';
 import type { Equipment, InventorySession } from '../types';
 
 interface ScannerOcrViewProps {
@@ -32,6 +41,9 @@ export const ScannerOcrView: React.FC<ScannerOcrViewProps> = ({ syncTrigger, onO
   const [ocrBusy, setOcrBusy] = useState(false);
   const [flashMode, setFlashMode] = useState<'OFF' | 'TORCH' | 'AUTO'>('OFF');
   const [torchActive, setTorchActive] = useState(false);
+  const [zoomLevel, setZoomLevel] = useState(1);
+  const [hasHardwareZoom, setHasHardwareZoom] = useState(false);
+  const [zoomRange, setZoomRange] = useState<ZoomRange>({ min: 1, max: 4, step: 0.2 });
   const [codeInput, setCodeInput] = useState('');
   const [readMethod, setReadMethod] = useState<'CODIGO_BARRAS' | 'OCR' | 'MANUAL'>('MANUAL');
   const [lookupResult, setLookupResult] = useState<{ found: boolean; equipment: Equipment | null } | null>(null);
@@ -142,8 +154,18 @@ export const ScannerOcrView: React.FC<ScannerOcrViewProps> = ({ syncTrigger, onO
       videoRef.current.srcObject = null;
     }
     setTorchActive(false);
+    setZoomLevel(1);
+    setHasHardwareZoom(false);
     setCameraActive(false);
   }, []);
+
+  const handleZoomChange = async (next: number) => {
+    const clamped = Math.max(zoomRange.min, Math.min(zoomRange.max, Number(next.toFixed(1))));
+    setZoomLevel(clamped);
+    if (cameraActive && hasHardwareZoom) {
+      await applyCameraZoomConstraint(videoRef.current, clamped);
+    }
+  };
 
   useEffect(() => {
     return () => stopCamera();
@@ -190,6 +212,11 @@ export const ScannerOcrView: React.FC<ScannerOcrViewProps> = ({ syncTrigger, onO
       );
       controlsRef.current = controls;
 
+      const zSupport = inspectCameraZoomSupport(videoRef.current);
+      setHasHardwareZoom(zSupport.supported);
+      setZoomRange(zSupport.range);
+      setZoomLevel(zSupport.range.min);
+
       if (flashMode === 'TORCH') {
         await applyTorch(true);
       } else if (flashMode === 'AUTO') {
@@ -209,29 +236,21 @@ export const ScannerOcrView: React.FC<ScannerOcrViewProps> = ({ syncTrigger, onO
     if (!videoRef.current || !canvasRef.current) return;
     setOcrBusy(true);
     setErrorMsg('');
-    setStatusMsg('Executando OCR no frame capturado...');
+    setStatusMsg('Executando OCR focado em RG/números...');
     try {
       const video = videoRef.current;
       const canvas = canvasRef.current;
-      canvas.width = video.videoWidth || 1280;
-      canvas.height = video.videoHeight || 720;
-      const ctx = canvas.getContext('2d');
-      if (!ctx) throw new Error('Canvas indisponível.');
-      ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+      const digitalFactor = hasHardwareZoom ? 1 : zoomLevel;
+      captureZoomedOcrCanvas(video, canvas, digitalFactor);
 
       const worker = await createWorker('eng');
       const { data } = await worker.recognize(canvas);
       await worker.terminate();
 
-      const rawText = data.text || '';
-      // Prefer RG-like patterns (e.g., 2221927801988-2 or 8+ alphanumeric chars)
-      const rgMatch =
-        rawText.match(/\b\d{10,15}-\d\b/) ||
-        rawText.match(/\b[A-Z0-9-]{7,18}\b/i);
-      const extracted = (rgMatch ? rgMatch[0] : rawText.replace(/\s+/g, ' ').trim()).trim();
+      const extracted = extractRgFocusedText(data.text || '');
 
       if (!extracted) {
-        setErrorMsg('Nenhum texto legível encontrado. Aproxime a placa/etiqueta e tente novamente.');
+        setErrorMsg('Nenhum RG ou código numérico legível encontrado (palavras sem números são ignoradas). Aproxime ou aumente o zoom e tente novamente.');
         setStatusMsg('');
       } else {
         setCodeInput(extracted);
@@ -319,15 +338,6 @@ export const ScannerOcrView: React.FC<ScannerOcrViewProps> = ({ syncTrigger, onO
               </button>
               <button
                 type="button"
-                onClick={captureOcrFrame}
-                disabled={ocrBusy}
-                className="inline-flex items-center gap-2 px-4 py-2.5 text-sm font-medium rounded-lg bg-emerald-600 text-white hover:bg-emerald-700 min-h-[44px]"
-              >
-                <Sparkles className="w-4 h-4" />
-                {ocrBusy ? 'Lendo OCR...' : 'Capturar Texto / RG via OCR'}
-              </button>
-              <button
-                type="button"
                 onClick={stopCamera}
                 className="inline-flex items-center gap-2 px-4 py-2.5 text-sm font-medium rounded-lg border border-slate-300 dark:border-slate-700 min-h-[44px]"
               >
@@ -338,9 +348,82 @@ export const ScannerOcrView: React.FC<ScannerOcrViewProps> = ({ syncTrigger, onO
           )}
         </div>
 
-        <div className={cameraActive ? 'relative rounded-xl overflow-hidden bg-black border border-slate-800' : 'hidden'}>
-          <video ref={videoRef} className="w-full max-h-72 object-cover" muted playsInline />
-          <canvas ref={canvasRef} className="hidden" />
+        <div className={cameraActive ? 'space-y-3' : 'hidden'}>
+          <div className="relative rounded-xl overflow-hidden bg-black border border-slate-800">
+            <video
+              ref={videoRef}
+              className="w-full max-h-72 object-cover transition-transform duration-150 origin-center"
+              style={!hasHardwareZoom && zoomLevel > 1 ? { transform: `scale(${zoomLevel})` } : undefined}
+              muted
+              playsInline
+            />
+            <div className="pointer-events-none absolute inset-0 flex items-center justify-center">
+              <div className="w-4/5 max-w-xs h-16 border-2 border-emerald-400/70 rounded-lg shadow-[0_0_0_9999px_rgba(0,0,0,0.18)]" />
+            </div>
+            <canvas ref={canvasRef} className="hidden" />
+          </div>
+
+          {/* Controles de Zoom da Câmera */}
+          <div className="flex flex-wrap items-center gap-2 p-2.5 rounded-lg bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-800 text-xs">
+            <button
+              type="button"
+              onClick={() => handleZoomChange(zoomLevel - 0.5)}
+              disabled={zoomLevel <= zoomRange.min}
+              className="inline-flex items-center justify-center w-9 h-9 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 disabled:opacity-40"
+              title="Diminuir zoom"
+            >
+              <ZoomOut className="w-4 h-4" />
+            </button>
+            <input
+              type="range"
+              min={zoomRange.min}
+              max={zoomRange.max}
+              step={zoomRange.step}
+              value={zoomLevel}
+              onChange={(e) => handleZoomChange(Number(e.target.value))}
+              className="flex-1 min-w-[120px] accent-blue-600 cursor-pointer"
+              aria-label="Zoom da câmera"
+            />
+            <button
+              type="button"
+              onClick={() => handleZoomChange(zoomLevel + 0.5)}
+              disabled={zoomLevel >= zoomRange.max}
+              className="inline-flex items-center justify-center w-9 h-9 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 disabled:opacity-40"
+              title="Aumentar zoom"
+            >
+              <ZoomIn className="w-4 h-4" />
+            </button>
+            <span className="font-mono font-semibold text-slate-700 dark:text-slate-200 min-w-[78px] text-right">
+              {zoomLevel.toFixed(1)}x {hasHardwareZoom ? '(Óptico)' : '(Digital)'}
+            </span>
+            <div className="flex gap-1">
+              {[1, 2, 3].filter((v) => v <= zoomRange.max).map((preset) => (
+                <button
+                  key={preset}
+                  type="button"
+                  onClick={() => handleZoomChange(preset)}
+                  className={`px-2 py-1 rounded border font-mono ${
+                    Math.abs(zoomLevel - preset) < 0.15
+                      ? 'border-blue-600 bg-blue-50 dark:bg-blue-950/40 text-blue-700 dark:text-blue-300 font-semibold'
+                      : 'border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800'
+                  }`}
+                >
+                  {preset}x
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {/* Botão Capturar OCR abaixo da câmera */}
+          <button
+            type="button"
+            onClick={captureOcrFrame}
+            disabled={ocrBusy}
+            className="w-full inline-flex items-center justify-center gap-2 px-4 py-3 text-sm font-semibold rounded-lg bg-emerald-600 text-white hover:bg-emerald-700 disabled:opacity-60 min-h-[46px] shadow-sm"
+          >
+            <Sparkles className="w-4 h-4" />
+            {ocrBusy ? 'Lendo OCR (Foco em RG)...' : 'Capturar Texto / RG via OCR'}
+          </button>
         </div>
 
         <form

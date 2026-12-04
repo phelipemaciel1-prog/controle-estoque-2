@@ -1,19 +1,27 @@
 import base64
+import csv
 import io
 import json
 import os
+import re
 import socket
 import sqlite3
 import threading
 import unicodedata
 import urllib.parse
 import webbrowser
+import xml.etree.ElementTree as ET
 import zipfile
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, date, timedelta, timezone
+from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set
 
 import openpyxl
+try:
+    import xlrd  # type: ignore
+except Exception:
+    xlrd = None
 import qrcode
 import uvicorn
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, UploadFile, WebSocket, WebSocketDisconnect
@@ -21,7 +29,7 @@ from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 
 from auth import ALL_PERMISSIONS, ROLE_DEFAULT_PERMISSIONS, generate_token, hash_password, resolve_permissions, verify_password
-from database import ALL_EQUIPMENT_COLUMNS, DEFAULT_USER_COLUMNS, get_connection, get_db_path, init_db
+from database import ALL_EQUIPMENT_COLUMNS, DEFAULT_USER_COLUMNS, get_connection, get_db_path, init_db, sync_equipment_catalogs
 from paths import ensure_tec_directories, get_app_base_dir, get_bundled_resource_dir, get_tec_paths
 
 import argparse
@@ -264,6 +272,7 @@ def list_equipments(
     status: str = "TODOS",
     condicao: str = "TODOS",
     logomarca: str = "TODOS",
+    tagFilter: str = "TODOS",
     scrapOnly: str = "0",
     pendingFiscalOnly: str = "0",
     sort: str = "rg",
@@ -282,23 +291,35 @@ def list_equipments(
     where = ["e.is_active = 1"]
     params: List[Any] = []
     if q.strip():
-        like = f"%{q.strip()}%"
-        where.append("(e.rg LIKE ? OR e.etiqueta LIKE ? OR e.modelo LIKE ? OR e.logomarca LIKE ? OR e.patrimonio LIKE ? OR e.descricao LIKE ?)")
-        params.extend([like] * 6)
+        from database import norm_pt_sql
+        like = f"%{norm_pt_sql(q.strip())}%"
+        where.append("(NORM_PT(e.rg) LIKE ? OR NORM_PT(e.etiqueta) LIKE ? OR NORM_PT(e.modelo) LIKE ? OR NORM_PT(e.logomarca) LIKE ? OR NORM_PT(e.patrimonio) LIKE ? OR NORM_PT(e.descricao) LIKE ? OR NORM_PT(e.nf) LIKE ? OR NORM_PT(e.os) LIKE ? OR NORM_PT(e.hu) LIKE ? OR NORM_PT(e.tag_comment) LIKE ?)")
+        params.extend([like] * 10)
     if cdd and cdd != "TODOS":
-        where.append("e.cdd = ?")
+        where.append("NORM_PT(e.cdd) = NORM_PT(?)")
         params.append(cdd)
     if status and status != "TODOS":
-        where.append("e.status = ?")
+        where.append("NORM_PT(e.status) = NORM_PT(?)")
         params.append(status)
     if condicao and condicao != "TODOS":
-        where.append("e.condicao = ?")
-        params.append(condicao)
+        if condicao == "SEM_CONDICAO":
+            where.append("TRIM(COALESCE(e.condicao, '')) = ''")
+        else:
+            where.append("NORM_PT(e.condicao) = NORM_PT(?)")
+            params.append(condicao)
     if logomarca and logomarca != "TODOS":
-        where.append("e.logomarca = ?")
+        where.append("NORM_PT(e.logomarca) = NORM_PT(?)")
         params.append(logomarca)
+    if tagFilter and tagFilter != "TODOS":
+        if tagFilter == "MARCADOS":
+            where.append("TRIM(COALESCE(e.tag_type, '')) != ''")
+        elif tagFilter == "SEM_MARCACAO":
+            where.append("TRIM(COALESCE(e.tag_type, '')) = ''")
+        else:
+            where.append("e.tag_type = ?")
+            params.append(tagFilter)
     if scrapOnly in ("1", "true"):
-        where.append("(LOWER(e.status) LIKE '%descart%' OR LOWER(e.status) LIKE '%sucat%' OR LOWER(e.condicao) LIKE '%sucat%')")
+        where.append("(NORM_PT(e.status) LIKE '%descart%' OR NORM_PT(e.status) LIKE '%sucat%' OR NORM_PT(e.condicao) LIKE '%sucat%')")
     if pendingFiscalOnly in ("1", "true"):
         where.append(
             "(NOT EXISTS (SELECT 1 FROM fiscal_records f1 WHERE f1.equipment_rg = e.rg AND f1.nf_type='RETORNO' AND f1.status IN ('Conferida','Documento anexado','Emitida','Não se aplica')) OR NOT EXISTS (SELECT 1 FROM fiscal_records f2 WHERE f2.equipment_rg = e.rg AND f2.nf_type='ARMAZENAGEM' AND f2.status IN ('Conferida','Documento anexado','Emitida','Não se aplica')))"
@@ -391,7 +412,11 @@ async def update_equipment(rg: str, payload: Dict[str, Any], user: Dict[str, Any
     if not eq:
         conn.close()
         raise HTTPException(status_code=404, detail="Equipamento não encontrado.")
-    editable = ["cdd", "logomarca", "modelo", "etiqueta", "status", "condicao", "sta", "data_estoque", "hu", "contrato", "nf", "os", "descricao", "endereco", "data_fabricacao", "patrimonio", "voltagem", "legenda", "cliente_nacional", "canal", "conectividade"]
+    editable = [
+        "cdd", "logomarca", "modelo", "etiqueta", "status", "condicao", "sta", "data_estoque", "hu", "contrato",
+        "nf", "os", "descricao", "endereco", "data_fabricacao", "patrimonio", "voltagem", "legenda",
+        "cliente_nacional", "canal", "conectividade", "tag_type", "tag_comment", "tag_highlight",
+    ]
     sets, params = [], []
     for f in editable:
         if f in payload:
@@ -434,6 +459,54 @@ async def batch_update(payload: Dict[str, Any], user: Dict[str, Any] = Depends(r
     conn.close()
     await ws_manager.broadcast("equipments", "batch_update", len(rgs), user["full_name"])
     return {"ok": True, "count": len(rgs)}
+
+
+@app.post("/api/equipments/batch-mark")
+async def batch_mark(payload: Dict[str, Any], user: Dict[str, Any] = Depends(require_any_perm(["edit_stock", "batch_edit"]))):
+    rgs = payload.get("rgs") or []
+    if not rgs:
+        raise HTTPException(status_code=400, detail="Selecione ao menos um equipamento.")
+    clean_tag = str(payload.get("tag_type") or "").strip()
+    clean_comment = str(payload.get("tag_comment") or "").strip() if clean_tag else ""
+    highlight_val = 1 if (clean_tag and payload.get("tag_highlight") in (True, 1, "1")) else 0
+    now = datetime.now(timezone.utc).isoformat()
+    conn = get_connection()
+    for rg in rgs:
+        conn.execute(
+            "UPDATE equipments SET tag_type = ?, tag_comment = ?, tag_highlight = ?, updated_at = ?, updated_by = ? WHERE rg = ?",
+            (clean_tag, clean_comment, highlight_val, now, user["full_name"], rg),
+        )
+        summary = f"Marcação aplicada: {clean_tag}" + (f" — {clean_comment}" if clean_comment else "") if clean_tag else "Marcação removida do equipamento"
+        conn.execute(
+            "INSERT INTO movement_logs (equipment_rg, action_type, summary, details_json, user_id, user_name, created_at) VALUES (?, 'MARCACAO_LOTE', ?, ?, ?, ?, ?)",
+            (rg, summary, json.dumps({"tag_type": clean_tag, "tag_comment": clean_comment, "tag_highlight": highlight_val}), user["id"], user["full_name"], now),
+        )
+    conn.commit()
+    conn.close()
+    await ws_manager.broadcast("equipments", "batch_mark", len(rgs), user["full_name"])
+    return {"ok": True, "count": len(rgs)}
+
+
+@app.post("/api/equipments/batch-delete")
+async def batch_delete(payload: Dict[str, Any], user: Dict[str, Any] = Depends(require_any_perm(["edit_stock", "batch_edit"]))):
+    rgs = payload.get("rgs") or []
+    if not rgs:
+        raise HTTPException(status_code=400, detail="Selecione ao menos um equipamento para excluir.")
+    now = datetime.now(timezone.utc).isoformat()
+    conn = get_connection()
+    deleted_count = 0
+    for rg in rgs:
+        cur = conn.execute("DELETE FROM equipments WHERE rg = ?", (rg,))
+        if cur.rowcount > 0:
+            deleted_count += 1
+            conn.execute(
+                "INSERT INTO movement_logs (equipment_rg, action_type, summary, details_json, user_id, user_name, created_at) VALUES (?, 'EXCLUSAO_LOTE', 'Equipamento excluído diretamente pelo painel de estoque', '{}', ?, ?, ?)",
+                (rg, user["id"], user["full_name"], now),
+            )
+    conn.commit()
+    conn.close()
+    await ws_manager.broadcast("equipments", "batch_delete", deleted_count, user["full_name"])
+    return {"ok": True, "deletedCount": deleted_count}
 
 
 @app.post("/api/equipments/{rg:path}/observations", status_code=201)
@@ -589,7 +662,23 @@ async def delete_fiscal(fid: int, user: Dict[str, Any] = Depends(require_perm("m
 @app.get("/api/imports")
 def list_imports(_user: Dict[str, Any] = Depends(require_perm("view_stock"))):
     conn = get_connection()
-    rows = [dict(r) for r in conn.execute("SELECT v.*, (SELECT COUNT(*) FROM import_diffs d WHERE d.version_id = v.id AND d.resolution = 'PENDENTE') as pending_count FROM import_versions v ORDER BY v.version_number DESC").fetchall()]
+    now = datetime.now(timezone.utc).isoformat()
+    conn.execute(
+        """
+        UPDATE import_versions
+        SET status = 'APROVADA', approved_at = COALESCE(approved_at, ?)
+        WHERE status != 'APROVADA'
+          AND (SELECT COUNT(*) FROM import_diffs d WHERE d.version_id = import_versions.id AND d.resolution = 'PENDENTE') = 0
+        """,
+        (now,),
+    )
+    conn.commit()
+    rows = [
+        dict(r)
+        for r in conn.execute(
+            "SELECT v.*, (SELECT COUNT(*) FROM import_diffs d WHERE d.version_id = v.id AND d.resolution = 'PENDENTE') as pending_count FROM import_versions v ORDER BY v.version_number DESC"
+        ).fetchall()
+    ]
     conn.close()
     return {"versions": rows}
 
@@ -600,70 +689,274 @@ def _norm_header(h: str) -> str:
     return "".join(ch for ch in s.lower() if ch.isalnum())
 
 
+def _clean_cell(val: Any) -> str:
+    if val is None:
+        return ""
+    if isinstance(val, (datetime, date)):
+        return val.strftime("%d/%m/%Y")
+    if isinstance(val, float):
+        if val.is_integer():
+            return str(int(val))
+        return re.sub(r"\.0+$", "", str(val))
+    if isinstance(val, int):
+        return str(val)
+    s = str(val).replace("\u00a0", " ").replace("\ufeff", "").replace("\u200b", "").strip()
+    while s.startswith("'"):
+        s = s[1:].strip()
+    if re.match(r"^\d+\.0+$", s):
+        s = re.sub(r"\.0+$", "", s)
+    return s
+
+
+def _clean_compare(val: Any) -> str:
+    return re.sub(r"\s+", " ", _clean_cell(val))
+
+
+def _norm_rg_exact(rg: str) -> str:
+    return re.sub(r"\s+", "", _clean_cell(rg)).upper()
+
+
+def _norm_rg_loose(rg: str) -> str:
+    alnum = re.sub(r"[^a-zA-Z0-9]", "", _clean_cell(rg)).upper()
+    return alnum.lstrip("0") or alnum
+
+
+class _HtmlTableParser(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__()
+        self.rows: List[List[str]] = []
+        self._in_row = False
+        self._in_cell = False
+        self._curr_row: List[str] = []
+        self._curr_cell: List[str] = []
+
+    def handle_starttag(self, tag: str, attrs: Any) -> None:
+        t = tag.lower()
+        if t == "tr":
+            self._in_row = True
+            self._curr_row = []
+        elif t in ("td", "th") and self._in_row:
+            self._in_cell = True
+            self._curr_cell = []
+
+    def handle_endtag(self, tag: str) -> None:
+        t = tag.lower()
+        if t in ("td", "th") and self._in_cell:
+            self._curr_row.append("".join(self._curr_cell).strip())
+            self._in_cell = False
+        elif t == "tr" and self._in_row:
+            if any(c.strip() for c in self._curr_row):
+                self.rows.append(self._curr_row)
+            self._in_row = False
+
+    def handle_data(self, data: str) -> None:
+        if self._in_cell:
+            self._curr_cell.append(data)
+
+
+def _extract_matrix_from_upload(content: bytes, filename: str) -> List[List[Any]]:
+    ext = Path(filename or "").suffix.lower()
+    head = content[:64].lstrip()
+
+    # 1. HTML table disguised as .xls (very common in Log Smart / ERP exports)
+    head_lower = content[:1024].lower()
+    if b"<table" in head_lower or b"<html" in head_lower:
+        parser = _HtmlTableParser()
+        decoded = None
+        for enc in ("utf-8-sig", "latin-1", "cp1252"):
+            try:
+                decoded = content.decode(enc)
+                break
+            except Exception:
+                continue
+        if decoded:
+            parser.feed(decoded)
+            if len(parser.rows) >= 2:
+                return parser.rows
+
+    # 2. SpreadsheetML XML (.xls XML 2003)
+    if b"<workbook" in head_lower or (head.startswith(b"<?xml") and b"<row" in content[:4096].lower()):
+        try:
+            root = ET.fromstring(content.decode("utf-8-sig", errors="ignore"))
+            rows_xml: List[List[str]] = []
+            for row_el in root.iter():
+                if row_el.tag.lower().endswith("row"):
+                    r_vals: List[str] = []
+                    for cell_el in row_el:
+                        if cell_el.tag.lower().endswith("cell"):
+                            txt = "".join(cell_el.itertext()).strip()
+                            r_vals.append(txt)
+                    if any(v for v in r_vals):
+                        rows_xml.append(r_vals)
+            if len(rows_xml) >= 2:
+                return rows_xml
+        except Exception:
+            pass
+
+    # 3. Binary .xls (OLE2 compound doc)
+    if (ext == ".xls" or content[:4] == b"\xd0\xcf\x11\xe0") and xlrd is not None:
+        try:
+            book = xlrd.open_workbook(file_contents=content)
+            sheet = book.sheet_by_index(0)
+            matrix: List[List[Any]] = []
+            for r in range(sheet.nrows):
+                row_vals: List[Any] = []
+                for c in range(sheet.ncols):
+                    cell = sheet.cell(r, c)
+                    if cell.ctype == xlrd.XL_CELL_DATE:
+                        dt_tuple = xlrd.xldate_as_tuple(cell.value, book.datemode)
+                        row_vals.append(f"{dt_tuple[2]:02d}/{dt_tuple[1]:02d}/{dt_tuple[0]:04d}")
+                    elif cell.ctype == xlrd.XL_CELL_NUMBER and float(cell.value).is_integer():
+                        row_vals.append(int(cell.value))
+                    else:
+                        row_vals.append(cell.value)
+                matrix.append(row_vals)
+            return matrix
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Erro ao ler arquivo .xls: {exc}")
+
+    # 4. CSV
+    if ext == ".csv":
+        text = content.decode("utf-8-sig", errors="replace")
+        delim = ";" if text.count(";") > text.count(",") else ","
+        return list(csv.reader(io.StringIO(text), delimiter=delim))
+
+    # 5. XLSX (ZIP)
+    try:
+        wb = openpyxl.load_workbook(io.BytesIO(content), data_only=True)
+        ws = wb.active
+        return [list(r) for r in ws.iter_rows(values_only=True)]
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Não foi possível ler a planilha ({ext or 'arquivo'}): {exc}")
+
+
 @app.post("/api/imports/upload", status_code=201)
 async def upload_import(file: UploadFile = File(...), user: Dict[str, Any] = Depends(require_perm("import_logsmart"))):
     content = await file.read()
-    wb = openpyxl.load_workbook(io.BytesIO(content), data_only=True)
-    ws = wb.active
-    rows_iter = list(ws.iter_rows(values_only=True))
+    rows_iter = _extract_matrix_from_upload(content, file.filename or "")
     if len(rows_iter) < 2:
-        raise HTTPException(status_code=400, detail="Planilha vazia.")
-    headers = [str(h or "") for h in rows_iter[0]]
+        raise HTTPException(status_code=400, detail="Planilha vazia ou sem dados válidos.")
+
     col_map = {
-        "sta": "sta", "cdd": "cdd", "dataestoque": "data_estoque", "hu": "hu", "contrato": "contrato",
-        "rg": "rg", "nf": "nf", "os": "os", "equipamento": "modelo", "modelo": "modelo",
-        "descricao": "descricao", "endereco": "endereco", "status": "status", "condicao": "condicao",
-        "datafabricacao": "data_fabricacao", "logomarca": "logomarca", "etiqueta": "etiqueta",
+        "sta": "sta", "cdd": "cdd", "dataestoque": "data_estoque", "dataentradaestoque": "data_estoque",
+        "hu": "hu", "contrato": "contrato", "rg": "rg", "nf": "nf", "nflogsmart": "nf", "os": "os",
+        "equipamento": "modelo", "modelo": "modelo", "descricao": "descricao", "endereco": "endereco",
+        "quantidade": "quantidade", "reservado": "reservado", "saldo": "saldo",
+        "status": "status", "condicao": "condicao", "datafabricacao": "data_fabricacao",
+        "logomarca": "logomarca", "marca": "logomarca", "etiqueta": "etiqueta",
         "patrimonio": "patrimonio", "voltagem": "voltagem", "legenda": "legenda",
-        "clientenacional": "cliente_nacional", "cliente": "cliente_nacional", "canal": "canal", "conectividade": "conectividade",
+        "clientenacional": "cliente_nacional", "cliente": "cliente_nacional",
+        "canal": "canal", "conectividade": "conectividade",
     }
+
+    # Auto-detect header row in first 25 rows
+    header_idx = 0
+    fallback_idx = -1
+    for i in range(min(25, len(rows_iter))):
+        has_rg = False
+        known = 0
+        for c in rows_iter[i]:
+            k = _norm_header(_clean_cell(c))
+            if k == "rg":
+                has_rg = True
+            if k in col_map:
+                known += 1
+        if has_rg and known >= 2:
+            header_idx = i
+            break
+        if has_rg and fallback_idx < 0:
+            fallback_idx = i
+    else:
+        if fallback_idx >= 0:
+            header_idx = fallback_idx
+
+    headers = [_clean_cell(h) or f"col_{idx}" for idx, h in enumerate(rows_iter[header_idx])]
     parsed: Dict[str, Dict[str, Any]] = {}
-    for row in rows_iter[1:]:
+    for row in rows_iter[header_idx + 1:]:
         item: Dict[str, Any] = {"raw": {}}
         for idx, val in enumerate(row):
             h = headers[idx] if idx < len(headers) else f"col_{idx}"
-            sval = "" if val is None else str(val).strip()
+            sval = _clean_cell(val)
             item["raw"][h] = sval
             mapped = col_map.get(_norm_header(h))
             if mapped:
                 item[mapped] = sval
-        rg = item.get("rg", "").strip()
-        if rg:
-            parsed[rg] = item
+        rg = _clean_cell(item.get("rg", ""))
+        if not rg or _norm_header(rg) == "rg":
+            continue
+        item["rg"] = rg
+        parsed[rg] = item
+
+    if not parsed:
+        raise HTTPException(status_code=400, detail="Nenhum registro com coluna RG válida foi encontrado na planilha.")
 
     conn = get_connection()
     max_v = conn.execute("SELECT COALESCE(MAX(version_number), 0) FROM import_versions").fetchone()[0]
     next_v = max_v + 1
     now = datetime.now(timezone.utc).isoformat()
-    active_map = {r["rg"]: dict(r) for r in conn.execute("SELECT * FROM equipments WHERE is_active = 1").fetchall()}
+    active_rows = [dict(r) for r in conn.execute("SELECT * FROM equipments WHERE is_active = 1").fetchall()]
+
+    exact_map: Dict[str, Dict[str, Any]] = {}
+    loose_map: Dict[str, Optional[Dict[str, Any]]] = {}
+    for eq in active_rows:
+        db_rg = str(eq["rg"])
+        exact_map[db_rg] = eq
+        exact_map[_norm_rg_exact(db_rg)] = eq
+        loose = _norm_rg_loose(db_rg)
+        if loose:
+            loose_map[loose] = None if loose in loose_map else eq
+
+    comparable_fields = [
+        ("cdd", "CDD"), ("logomarca", "Logomarca"), ("modelo", "Modelo"), ("etiqueta", "Etiqueta"),
+        ("status", "Status"), ("condicao", "Condição"), ("sta", "STA"), ("data_estoque", "Data Estoque"),
+        ("hu", "HU"), ("contrato", "Contrato"), ("nf", "NF"), ("os", "OS"), ("descricao", "Descrição"),
+        ("endereco", "Endereço"), ("data_fabricacao", "Data Fabricação"), ("patrimonio", "Patrimônio"),
+        ("voltagem", "Voltagem"), ("legenda", "Legenda"), ("cliente_nacional", "Cliente Nacional"),
+        ("canal", "Canal"), ("conectividade", "Conectividade"),
+    ]
 
     diffs = []
-    novos = ausentes = alterados = 0
+    seen_db_rgs: Set[str] = set()
+    novos = ausentes = alterados = sem_mudanca = 0
     for rg, inc in parsed.items():
-        if rg not in active_map:
+        ex = exact_map.get(rg) or exact_map.get(_norm_rg_exact(rg))
+        if not ex:
+            cand = loose_map.get(_norm_rg_loose(rg))
+            if cand:
+                ex = cand
+        if not ex:
             novos += 1
             diffs.append((rg, "NOVO", "[]", "{}", json.dumps(inc)))
-        else:
-            ex = active_map[rg]
-            changed = []
-            for f in ("cdd", "logomarca", "modelo", "etiqueta", "status", "condicao", "descricao", "endereco", "patrimonio"):
-                nv = str(inc.get(f, "")).strip()
-                ov = str(ex.get(f, "")).strip()
-                if nv and nv != ov:
-                    changed.append({"field": f, "label": f.upper(), "previousValue": ov, "newValue": nv, "tecCurrentValue": ov, "isLockedInTec": False})
-            if changed:
-                alterados += 1
-                diffs.append((rg, "ALTERADO", json.dumps(changed), json.dumps(ex), json.dumps(inc)))
-    for rg, ex in active_map.items():
-        if rg not in parsed:
-            ausentes += 1
-            diffs.append((rg, "AUSENTE", "[]", json.dumps(ex), "{}"))
+            continue
 
-    summary = {"novos": novos, "ausentes": ausentes, "alterados": alterados}
+        canonical_rg = str(ex["rg"])
+        seen_db_rgs.add(canonical_rg)
+        changed = []
+        for f, lbl in comparable_fields:
+            if f not in inc:
+                continue
+            nv = _clean_compare(inc.get(f, ""))
+            ov = _clean_compare(ex.get(f, ""))
+            if nv != ov:
+                changed.append({"field": f, "label": lbl, "previousValue": ov, "newValue": nv, "tecCurrentValue": ov, "isLockedInTec": False})
+        if changed:
+            alterados += 1
+            diffs.append((canonical_rg, "ALTERADO", json.dumps(changed), json.dumps(ex), json.dumps({**inc, "rg": canonical_rg})))
+        else:
+            sem_mudanca += 1
+
+    for ex in active_rows:
+        db_rg = str(ex["rg"])
+        if db_rg not in seen_db_rgs:
+            ausentes += 1
+            diffs.append((db_rg, "AUSENTE", "[]", json.dumps(ex), "{}"))
+
+    summary = {"novos": novos, "ausentes": ausentes, "alterados": alterados, "sem_mudanca": sem_mudanca}
     status_ver = "APROVADA" if not diffs else "EM_CONFERENCIA"
+    approved_at = now if not diffs else None
     cur = conn.execute(
-        "INSERT INTO import_versions (version_number, filename, stored_path, total_rows, status, summary_json, uploaded_by, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-        (next_v, file.filename, file.filename, len(parsed), status_ver, json.dumps(summary), user["full_name"], now),
+        "INSERT INTO import_versions (version_number, filename, stored_path, total_rows, status, summary_json, uploaded_by, created_at, approved_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (next_v, file.filename, file.filename, len(parsed), status_ver, json.dumps(summary), user["full_name"], now, approved_at),
     )
     ver_id = cur.lastrowid
     for rg, dt, cf, pd, nd in diffs:
@@ -674,7 +967,7 @@ async def upload_import(file: UploadFile = File(...), user: Dict[str, Any] = Dep
     conn.commit()
     conn.close()
     await ws_manager.broadcast("imports", "upload", ver_id, user["full_name"])
-    return {"versionId": ver_id, "versionNumber": next_v, "totalRows": len(parsed), "summary": summary}
+    return {"versionId": ver_id, "versionNumber": next_v, "totalRows": len(parsed), "status": status_ver, "summary": summary}
 
 
 @app.get("/api/imports/{ver_id}/diffs")
@@ -701,15 +994,62 @@ def _apply_diff_resolution(conn: sqlite3.Connection, diff_id: int, resolution: s
     rg = diff["rg"]
     dt = diff["diff_type"]
     nd = json.loads(diff["new_data_json"] or "{}")
+    allowed_fields = {
+        "cdd", "logomarca", "modelo", "etiqueta", "status", "condicao", "sta", "data_estoque",
+        "hu", "contrato", "nf", "os", "descricao", "endereco", "data_fabricacao", "patrimonio",
+        "voltagem", "legenda", "cliente_nacional", "canal", "conectividade",
+    }
     if dt == "NOVO" and resolution == "ACEITAR":
-        conn.execute(
-            "INSERT OR IGNORE INTO equipments (rg, cdd, logomarca, modelo, etiqueta, status, condicao, is_active, created_at, updated_at, updated_by) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)",
-            (rg, nd.get("cdd", ""), nd.get("logomarca", ""), nd.get("modelo", ""), nd.get("etiqueta", ""), nd.get("status", "Disponível"), nd.get("condicao", ""), now, now, actor_name),
-        )
+        existing = conn.execute("SELECT id FROM equipments WHERE rg = ?", (rg,)).fetchone()
+        if existing:
+            conn.execute(
+                """
+                UPDATE equipments SET
+                  cdd=?, logomarca=?, modelo=?, etiqueta=?, status=?, condicao=?, sta=?, data_estoque=?,
+                  hu=?, contrato=?, nf=?, os=?, descricao=?, endereco=?, data_fabricacao=?, patrimonio=?,
+                  voltagem=?, legenda=?, cliente_nacional=?, canal=?, conectividade=?, logsmart_raw_json=?,
+                  source_version_id=?, is_active=1, updated_at=?, updated_by=?
+                WHERE rg=?
+                """,
+                (
+                    nd.get("cdd", ""), nd.get("logomarca", ""), nd.get("modelo", ""), nd.get("etiqueta", ""),
+                    nd.get("status", "Disponível"), nd.get("condicao", ""), nd.get("sta", ""), nd.get("data_estoque", ""),
+                    nd.get("hu", ""), nd.get("contrato", ""), nd.get("nf", ""), nd.get("os", ""),
+                    nd.get("descricao", ""), nd.get("endereco", ""), nd.get("data_fabricacao", ""), nd.get("patrimonio", ""),
+                    nd.get("voltagem", ""), nd.get("legenda", ""), nd.get("cliente_nacional", ""), nd.get("canal", ""),
+                    nd.get("conectividade", ""), json.dumps(nd.get("raw", {})), diff["version_id"], now, actor_name, rg,
+                ),
+            )
+        else:
+            conn.execute(
+                """
+                INSERT INTO equipments (
+                  rg, cdd, logomarca, modelo, etiqueta, status, condicao, sta, data_estoque, hu,
+                  contrato, nf, os, descricao, endereco, data_fabricacao, patrimonio, voltagem,
+                  legenda, cliente_nacional, canal, conectividade, logsmart_raw_json, source_version_id,
+                  is_active, created_at, updated_at, updated_by
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)
+                """,
+                (
+                    rg, nd.get("cdd", ""), nd.get("logomarca", ""), nd.get("modelo", ""), nd.get("etiqueta", ""),
+                    nd.get("status", "Disponível"), nd.get("condicao", ""), nd.get("sta", ""), nd.get("data_estoque", ""),
+                    nd.get("hu", ""), nd.get("contrato", ""), nd.get("nf", ""), nd.get("os", ""),
+                    nd.get("descricao", ""), nd.get("endereco", ""), nd.get("data_fabricacao", ""), nd.get("patrimonio", ""),
+                    nd.get("voltagem", ""), nd.get("legenda", ""), nd.get("cliente_nacional", ""), nd.get("canal", ""),
+                    nd.get("conectividade", ""), json.dumps(nd.get("raw", {})), diff["version_id"], now, now, actor_name,
+                ),
+            )
     elif dt == "ALTERADO" and resolution == "ACEITAR":
         changed = json.loads(diff["changed_fields_json"] or "[]")
+        sets, params = [], []
         for ch in changed:
-            conn.execute(f"UPDATE equipments SET {ch['field']} = ?, updated_at = ?, updated_by = ? WHERE rg = ?", (ch["newValue"], now, actor_name, rg))
+            fld = ch.get("field")
+            if fld in allowed_fields:
+                sets.append(f"{fld} = ?")
+                params.append(ch.get("newValue", ""))
+        sets.extend(["logsmart_raw_json = ?", "source_version_id = ?", "updated_at = ?", "updated_by = ?"])
+        params.extend([json.dumps(nd.get("raw", {})), diff["version_id"], now, actor_name, rg])
+        conn.execute(f"UPDATE equipments SET {', '.join(sets)} WHERE rg = ?", params)
     elif dt == "AUSENTE" and resolution == "CONFIRMAR_SAIDA":
         ex = conn.execute("SELECT * FROM equipments WHERE rg = ?", (rg,)).fetchone()
         if ex:
@@ -719,12 +1059,21 @@ def _apply_diff_resolution(conn: sqlite3.Connection, diff_id: int, resolution: s
                 (rg, ex["cdd"], ex["logomarca"], ex["modelo"], ex["etiqueta"], now[:10], actor_name, actor_name, now),
             )
     conn.execute("UPDATE import_diffs SET resolution = ?, resolved_by = ?, resolved_at = ? WHERE id = ?", (resolution, actor_name, now, diff_id))
+    pending_count = conn.execute(
+        "SELECT COUNT(*) FROM import_diffs WHERE version_id = ? AND resolution = 'PENDENTE'",
+        (diff["version_id"],),
+    ).fetchone()[0]
+    conn.execute(
+        "UPDATE import_versions SET status = ?, approved_at = ? WHERE id = ?",
+        ("APROVADA" if pending_count == 0 else "PARCIAL", now if pending_count == 0 else None, diff["version_id"]),
+    )
 
 
 @app.post("/api/imports/diffs/{diff_id}/resolve")
 async def resolve_diff(diff_id: int, payload: Dict[str, Any], user: Dict[str, Any] = Depends(require_perm("approve_import"))):
     conn = get_connection()
     _apply_diff_resolution(conn, diff_id, payload["resolution"], user["full_name"])
+    sync_equipment_catalogs(conn)
     conn.commit()
     conn.close()
     await ws_manager.broadcast("imports", "resolve", diff_id, user["full_name"])
@@ -737,10 +1086,35 @@ async def batch_resolve_diffs(ver_id: int, payload: Dict[str, Any], user: Dict[s
     ids = payload.get("diffIds") or [r["id"] for r in conn.execute("SELECT id FROM import_diffs WHERE version_id = ? AND resolution = 'PENDENTE'", (ver_id,)).fetchall()]
     for did in ids:
         _apply_diff_resolution(conn, did, payload["resolution"], user["full_name"])
+    sync_equipment_catalogs(conn)
     conn.commit()
     conn.close()
     await ws_manager.broadcast("imports", "batch_resolve", ver_id, user["full_name"])
     return {"ok": True, "count": len(ids)}
+
+
+@app.post("/api/imports/{ver_id}/approve-all")
+async def approve_all_diffs(ver_id: int, payload: Dict[str, Any] = None, user: Dict[str, Any] = Depends(require_perm("approve_import"))):
+    absent_action = "CONFIRMAR_SAIDA" if (payload or {}).get("absentAction") == "CONFIRMAR_SAIDA" else "MANTER_CADASTRO"
+    conn = get_connection()
+    pending = conn.execute(
+        "SELECT id, diff_type FROM import_diffs WHERE version_id = ? AND resolution = 'PENDENTE'",
+        (ver_id,),
+    ).fetchall()
+    for row in pending:
+        res = absent_action if row["diff_type"] == "AUSENTE" else "ACEITAR"
+        _apply_diff_resolution(conn, row["id"], res, user["full_name"])
+    now = datetime.now(timezone.utc).isoformat()
+    conn.execute(
+        "UPDATE import_versions SET status = 'APROVADA', approved_at = COALESCE(approved_at, ?) WHERE id = ?",
+        (now, ver_id),
+    )
+    sync_equipment_catalogs(conn)
+    conn.commit()
+    conn.close()
+    await ws_manager.broadcast("imports", "approve_all", ver_id, user["full_name"])
+    await ws_manager.broadcast("equipments", "import_approve", ver_id, user["full_name"])
+    return {"ok": True, "resolvedCount": len(pending)}
 
 
 @app.get("/api/inventories")
@@ -908,8 +1282,18 @@ async def restore_exit(eid: int, user: Dict[str, Any] = Depends(require_perm("re
 @app.get("/api/catalogs")
 def get_catalogs(_user: Dict[str, Any] = Depends(get_current_user)):
     conn = get_connection()
-    rows = [dict(r) for r in conn.execute("SELECT * FROM catalogs WHERE is_active = 1 ORDER BY catalog_type, sort_order, name").fetchall()]
+    sync_equipment_catalogs(conn)
+    conn.commit()
+    raw_rows = [dict(r) for r in conn.execute("SELECT * FROM catalogs WHERE is_active = 1 ORDER BY catalog_type, sort_order, name").fetchall()]
     conn.close()
+    seen: Set[str] = set()
+    rows = []
+    for c in raw_rows:
+        key = f"{c['catalog_type']}:{str(c['name'] or '').strip().lower()}"
+        if key in seen:
+            continue
+        seen.add(key)
+        rows.append(c)
     return {"catalogs": rows}
 
 
@@ -982,11 +1366,22 @@ def list_users(_user: Dict[str, Any] = Depends(require_any_perm(["manage_users",
 
 @app.post("/api/users", status_code=201)
 async def create_user(payload: Dict[str, Any], user: Dict[str, Any] = Depends(require_perm("manage_users"))):
+    uname = str(payload.get("username", "")).strip()
+    fname = str(payload.get("full_name", "")).strip()
+    pw = str(payload.get("password", ""))
+    if not uname or not fname or len(pw) < 4:
+        raise HTTPException(status_code=400, detail="Informe usuário, nome completo e senha com ao menos 4 caracteres.")
     now = datetime.now(timezone.utc).isoformat()
     conn = get_connection()
+    exists = conn.execute("SELECT id FROM users WHERE LOWER(username) = LOWER(?)", (uname,)).fetchone()
+    if exists:
+        conn.close()
+        raise HTTPException(status_code=409, detail="Nome de usuário já cadastrado.")
+    perms = payload.get("permissions")
+    perms_json = json.dumps(perms) if isinstance(perms, list) else None
     cur = conn.execute(
-        "INSERT INTO users (username, full_name, password_hash, role, is_active, created_at, updated_at) VALUES (?, ?, ?, ?, 1, ?, ?)",
-        (payload["username"].strip(), payload["full_name"].strip(), hash_password(payload["password"]), payload.get("role", "OPERADOR"), now, now),
+        "INSERT INTO users (username, full_name, password_hash, role, permissions_json, is_active, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 1, ?, ?)",
+        (uname, fname, hash_password(pw), payload.get("role", "OPERADOR"), perms_json, now, now),
     )
     conn.commit()
     uid = cur.lastrowid

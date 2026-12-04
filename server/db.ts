@@ -70,12 +70,22 @@ export function getDbPath(): string {
   return path.join(paths.banco_de_dados, 'tec_estoque.db');
 }
 
+export function normalizePtSql(value: unknown): string {
+  if (value === null || value === undefined) return '';
+  return String(value)
+    .trim()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase();
+}
+
 export function getDb(): Database.Database {
   if (!dbInstance) {
     const dbPath = getDbPath();
     dbInstance = new Database(dbPath);
     dbInstance.pragma('journal_mode = WAL');
     dbInstance.pragma('foreign_keys = ON');
+    dbInstance.function('NORM_PT', { deterministic: true }, normalizePtSql);
     initializeSchema(dbInstance);
     seedInitialDatabase(dbInstance);
   }
@@ -149,6 +159,9 @@ export function initializeSchema(db: Database.Database): void {
       custom_fields_json TEXT NOT NULL DEFAULT '{}',
       source_version_id INTEGER,
       is_active INTEGER NOT NULL DEFAULT 1,
+      tag_type TEXT NOT NULL DEFAULT '',
+      tag_comment TEXT NOT NULL DEFAULT '',
+      tag_highlight INTEGER NOT NULL DEFAULT 0,
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL,
       updated_by TEXT NOT NULL DEFAULT 'Sistema'
@@ -357,6 +370,17 @@ export function initializeSchema(db: Database.Database): void {
     `);
   }
 
+  if (!colNames.has('tag_type')) {
+    db.exec(`ALTER TABLE equipments ADD COLUMN tag_type TEXT NOT NULL DEFAULT ''`);
+  }
+  if (!colNames.has('tag_comment')) {
+    db.exec(`ALTER TABLE equipments ADD COLUMN tag_comment TEXT NOT NULL DEFAULT ''`);
+  }
+  if (!colNames.has('tag_highlight')) {
+    db.exec(`ALTER TABLE equipments ADD COLUMN tag_highlight INTEGER NOT NULL DEFAULT 0`);
+  }
+  db.exec('CREATE INDEX IF NOT EXISTS idx_equipments_tag_type ON equipments(tag_type)');
+
   const prefRows = db
     .prepare("SELECT user_id, value_json FROM user_preferences WHERE pref_key = 'visible_columns'")
     .all() as Array<{ user_id: number; value_json: string }>;
@@ -484,8 +508,12 @@ export function seedInitialDatabase(db: Database.Database): void {
       const conditionColors: Record<string, string> = {
         'Liberado': '#15803D',
         'Em manutenção': '#D97706',
+        'Retrabalhado': '#0369A1',
+        'Retido Hub': '#7C3AED',
+        'Descarte': '#475569',
         'Bloqueado': '#DC2626',
-        'Sucata': '#475569',
+        'Novo': '#059669',
+        'Sucata': '#334155',
       };
 
       const insertCatalog = db.prepare(`
@@ -604,6 +632,56 @@ export function seedInitialDatabase(db: Database.Database): void {
 
       runTx();
       writeSystemLog('INFO', `Carga inicial concluída com ${records.length} equipamentos.`);
+    }
+  }
+
+  // Always ensure all distinct active equipment values (especially Condição, Status, CDD, Marca) are synced to catalogs
+  syncEquipmentCatalogs(db);
+}
+
+export function syncEquipmentCatalogs(db: Database.Database): void {
+  const defaultConditions: Array<[string, string]> = [
+    ['Liberado', '#15803D'],
+    ['Em manutenção', '#D97706'],
+    ['Retrabalhado', '#0369A1'],
+    ['Retido Hub', '#7C3AED'],
+    ['Descarte', '#475569'],
+    ['Bloqueado', '#DC2626'],
+    ['Novo', '#059669'],
+    ['Sucata', '#334155'],
+  ];
+  const insertCat = db.prepare(`
+    INSERT OR IGNORE INTO catalogs (catalog_type, name, color, metadata_json, sort_order, is_active)
+    VALUES (?, ?, ?, '{}', 99, 1)
+  `);
+  for (const [name, color] of defaultConditions) {
+    const existsLower = db
+      .prepare('SELECT id FROM catalogs WHERE catalog_type = ? AND LOWER(TRIM(name)) = LOWER(TRIM(?))')
+      .get('CONDICAO', name);
+    if (!existsLower) {
+      insertCat.run('CONDICAO', name, color);
+    }
+  }
+
+  const pairs: Array<{ col: 'condicao' | 'status' | 'cdd' | 'logomarca' | 'modelo'; type: string; color: string }> = [
+    { col: 'condicao', type: 'CONDICAO', color: '#475569' },
+    { col: 'status', type: 'STATUS', color: '#475569' },
+    { col: 'cdd', type: 'CDD', color: '#1E40AF' },
+    { col: 'logomarca', type: 'MARCA', color: '#334155' },
+    { col: 'modelo', type: 'MODELO', color: '#475569' },
+  ];
+
+  for (const { col, type, color } of pairs) {
+    const distinctRows = db
+      .prepare(`SELECT DISTINCT TRIM(${col}) as val FROM equipments WHERE is_active = 1 AND TRIM(${col}) != ''`)
+      .all() as Array<{ val: string }>;
+    for (const r of distinctRows) {
+      const existsLower = db
+        .prepare('SELECT id FROM catalogs WHERE catalog_type = ? AND LOWER(TRIM(name)) = LOWER(TRIM(?))')
+        .get(type, r.val);
+      if (!existsLower) {
+        insertCat.run(type, r.val, color);
+      }
     }
   }
 }

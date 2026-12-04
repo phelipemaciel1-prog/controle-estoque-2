@@ -25,6 +25,7 @@ a = Analysis(
         "uvicorn.lifespan.on",
         "websockets",
         "openpyxl",
+        "xlrd",
         "qrcode",
         "PIL",
     ],
