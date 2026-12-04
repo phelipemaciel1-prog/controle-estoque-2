@@ -5,6 +5,7 @@ import {
   Camera,
   CheckCircle2,
   ClipboardCheck,
+  Flashlight,
   PauseCircle,
   PlayCircle,
   Plus,
@@ -13,6 +14,7 @@ import {
   Sparkles,
   StopCircle,
   X,
+  Zap,
 } from 'lucide-react';
 import { apiFetch } from '../lib/api';
 import type { AuthUser, CatalogItem, InventoryScan, InventorySession } from '../types';
@@ -78,10 +80,13 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
   // Camera scanner modal state for inventory
   const [cameraActive, setCameraActive] = useState(false);
   const [ocrBusy, setOcrBusy] = useState(false);
+  const [flashMode, setFlashMode] = useState<'OFF' | 'TORCH' | 'AUTO'>('OFF');
+  const [torchActive, setTorchActive] = useState(false);
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const readerRef = useRef<BrowserMultiFormatReader | null>(null);
   const controlsRef = useRef<IScannerControls | null>(null);
+  const autoFlashTimerRef = useRef<number | null>(null);
 
   const canRun = user.role === 'ADMINISTRADOR' || user.permissions.includes('run_inventory');
   const canApprove = user.role === 'ADMINISTRADOR' || user.permissions.includes('approve_inventory');
@@ -158,6 +163,71 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
     }
   };
 
+  const applyTorch = useCallback(async (enabled: boolean): Promise<boolean> => {
+    try {
+      if (controlsRef.current?.switchTorch) {
+        await controlsRef.current.switchTorch(enabled);
+        setTorchActive(enabled);
+        return true;
+      }
+      const stream = videoRef.current?.srcObject as MediaStream | null;
+      const track = stream?.getVideoTracks?.()[0];
+      if (!track) return false;
+      const caps = track.getCapabilities?.() as (MediaTrackCapabilities & { torch?: boolean }) | undefined;
+      if (caps?.torch) {
+        await track.applyConstraints({
+          advanced: [{ torch: enabled } as MediaTrackConstraintSet & { torch?: boolean }],
+        });
+        setTorchActive(enabled);
+        return true;
+      }
+    } catch {
+      // ignore unsupported torch
+    }
+    return false;
+  }, []);
+
+  const isCameraFrameDark = useCallback((): boolean => {
+    const video = videoRef.current;
+    if (!video || !video.videoWidth || !video.videoHeight) return false;
+    const probe = document.createElement('canvas');
+    probe.width = 32;
+    probe.height = 32;
+    const ctx = probe.getContext('2d');
+    if (!ctx) return false;
+    ctx.drawImage(video, 0, 0, 32, 32);
+    const { data } = ctx.getImageData(0, 0, 32, 32);
+    let totalLuma = 0;
+    for (let i = 0; i < data.length; i += 4) {
+      totalLuma += 0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2];
+    }
+    return totalLuma / (data.length / 4) < 85;
+  }, []);
+
+  const handleFlashModeChange = async (nextMode: 'OFF' | 'TORCH' | 'AUTO') => {
+    setFlashMode(nextMode);
+    if (autoFlashTimerRef.current) {
+      window.clearTimeout(autoFlashTimerRef.current);
+      autoFlashTimerRef.current = null;
+    }
+    if (!cameraActive) return;
+
+    if (nextMode === 'OFF') {
+      await applyTorch(false);
+    } else if (nextMode === 'TORCH') {
+      const ok = await applyTorch(true);
+      if (!ok) {
+        setScanError('Lanterna/flash não disponível nesta câmera ou navegador (use Chrome/Edge no celular).');
+      }
+    } else {
+      const dark = isCameraFrameDark();
+      const ok = await applyTorch(dark);
+      if (dark && !ok) {
+        setScanError('Flash automático indisponível nesta câmera ou navegador.');
+      }
+    }
+  };
+
   const startInventoryCamera = async () => {
     setScanError('');
     setScanFeedback('');
@@ -180,22 +250,47 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
         }
       );
       controlsRef.current = controls;
+
+      if (flashMode === 'TORCH') {
+        await applyTorch(true);
+      } else if (flashMode === 'AUTO') {
+        autoFlashTimerRef.current = window.setTimeout(async () => {
+          if (isCameraFrameDark()) {
+            await applyTorch(true);
+          }
+        }, 650);
+      }
     } catch (err) {
       setCameraActive(false);
       setScanError(err instanceof Error ? err.message : 'Não foi possível iniciar a câmera.');
     }
   };
 
-  const stopInventoryCamera = () => {
+  const stopInventoryCamera = useCallback(() => {
+    if (autoFlashTimerRef.current) {
+      window.clearTimeout(autoFlashTimerRef.current);
+      autoFlashTimerRef.current = null;
+    }
     try {
+      controlsRef.current?.switchTorch?.(false).catch(() => {});
       controlsRef.current?.stop();
     } catch {
       // ignore
     }
+    if (videoRef.current?.srcObject) {
+      const stream = videoRef.current.srcObject as MediaStream;
+      stream.getTracks().forEach((t) => t.stop());
+      videoRef.current.srcObject = null;
+    }
     controlsRef.current = null;
     readerRef.current = null;
+    setTorchActive(false);
     setCameraActive(false);
-  };
+  }, []);
+
+  useEffect(() => {
+    return () => stopInventoryCamera();
+  }, [stopInventoryCamera]);
 
   const captureInventoryOcr = async () => {
     if (!videoRef.current || !canvasRef.current || !selectedId) return;
@@ -397,9 +492,38 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
 
                   {cameraActive && (
                     <div className="p-3 rounded-xl bg-slate-900 border border-slate-700 space-y-2">
-                      <div className="flex items-center justify-between text-xs text-white">
-                        <span>Câmera ativa para leitura contínua...</span>
-                        <div className="flex gap-2">
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-white">
+                        <span>
+                          Câmera ativa para leitura contínua...
+                          {torchActive && (
+                            <span className="ml-2 text-amber-400 font-medium">Flash ligado</span>
+                          )}
+                        </span>
+                        <div className="flex flex-wrap gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => handleFlashModeChange(flashMode === 'TORCH' ? 'OFF' : 'TORCH')}
+                            className={`px-2.5 py-1 rounded font-medium inline-flex items-center gap-1 ${
+                              flashMode === 'TORCH'
+                                ? 'bg-amber-500 text-slate-950'
+                                : 'bg-slate-700 text-white hover:bg-slate-600'
+                            }`}
+                          >
+                            <Flashlight className="w-3.5 h-3.5" />
+                            Tocha
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleFlashModeChange(flashMode === 'AUTO' ? 'OFF' : 'AUTO')}
+                            className={`px-2.5 py-1 rounded font-medium inline-flex items-center gap-1 ${
+                              flashMode === 'AUTO'
+                                ? 'bg-sky-500 text-slate-950'
+                                : 'bg-slate-700 text-white hover:bg-slate-600'
+                            }`}
+                          >
+                            <Zap className="w-3.5 h-3.5" />
+                            Auto
+                          </button>
                           <button
                             type="button"
                             onClick={captureInventoryOcr}

@@ -1,14 +1,16 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { BrowserMultiFormatReader } from '@zxing/browser';
+import { BrowserMultiFormatReader, type IScannerControls } from '@zxing/browser';
 import {
   AlertCircle,
   Camera,
   CheckCircle2,
   Eye,
+  Flashlight,
   ScanBarcode,
   Search,
   Sparkles,
   StopCircle,
+  Zap,
 } from 'lucide-react';
 import { createWorker } from 'tesseract.js';
 import { apiFetch } from '../lib/api';
@@ -23,10 +25,13 @@ export const ScannerOcrView: React.FC<ScannerOcrViewProps> = ({ syncTrigger, onO
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const readerRef = useRef<BrowserMultiFormatReader | null>(null);
-  const controlsRef = useRef<{ stop: () => void } | null>(null);
+  const controlsRef = useRef<IScannerControls | null>(null);
+  const autoFlashTimerRef = useRef<number | null>(null);
 
   const [cameraActive, setCameraActive] = useState(false);
   const [ocrBusy, setOcrBusy] = useState(false);
+  const [flashMode, setFlashMode] = useState<'OFF' | 'TORCH' | 'AUTO'>('OFF');
+  const [torchActive, setTorchActive] = useState(false);
   const [codeInput, setCodeInput] = useState('');
   const [readMethod, setReadMethod] = useState<'CODIGO_BARRAS' | 'OCR' | 'MANUAL'>('MANUAL');
   const [lookupResult, setLookupResult] = useState<{ found: boolean; equipment: Equipment | null } | null>(null);
@@ -52,9 +57,79 @@ export const ScannerOcrView: React.FC<ScannerOcrViewProps> = ({ syncTrigger, onO
     loadInventories();
   }, [loadInventories, syncTrigger]);
 
+  const applyTorch = useCallback(async (enabled: boolean): Promise<boolean> => {
+    try {
+      if (controlsRef.current?.switchTorch) {
+        await controlsRef.current.switchTorch(enabled);
+        setTorchActive(enabled);
+        return true;
+      }
+      const stream = videoRef.current?.srcObject as MediaStream | null;
+      const track = stream?.getVideoTracks?.()[0];
+      if (!track) return false;
+      const caps = track.getCapabilities?.() as (MediaTrackCapabilities & { torch?: boolean }) | undefined;
+      if (caps?.torch) {
+        await track.applyConstraints({
+          advanced: [{ torch: enabled } as MediaTrackConstraintSet & { torch?: boolean }],
+        });
+        setTorchActive(enabled);
+        return true;
+      }
+    } catch {
+      // ignore unsupported torch
+    }
+    return false;
+  }, []);
+
+  const isCameraFrameDark = useCallback((): boolean => {
+    const video = videoRef.current;
+    if (!video || !video.videoWidth || !video.videoHeight) return false;
+    const probe = document.createElement('canvas');
+    probe.width = 32;
+    probe.height = 32;
+    const ctx = probe.getContext('2d');
+    if (!ctx) return false;
+    ctx.drawImage(video, 0, 0, 32, 32);
+    const { data } = ctx.getImageData(0, 0, 32, 32);
+    let totalLuma = 0;
+    for (let i = 0; i < data.length; i += 4) {
+      totalLuma += 0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2];
+    }
+    return totalLuma / (data.length / 4) < 85;
+  }, []);
+
+  const handleFlashModeChange = async (nextMode: 'OFF' | 'TORCH' | 'AUTO') => {
+    setFlashMode(nextMode);
+    if (autoFlashTimerRef.current) {
+      window.clearTimeout(autoFlashTimerRef.current);
+      autoFlashTimerRef.current = null;
+    }
+    if (!cameraActive) return;
+
+    if (nextMode === 'OFF') {
+      await applyTorch(false);
+    } else if (nextMode === 'TORCH') {
+      const ok = await applyTorch(true);
+      if (!ok) {
+        setErrorMsg('Lanterna/flash não disponível nesta câmera ou navegador (use Chrome/Edge no celular).');
+      }
+    } else {
+      const dark = isCameraFrameDark();
+      const ok = await applyTorch(dark);
+      if (dark && !ok) {
+        setErrorMsg('Flash automático indisponível nesta câmera ou navegador.');
+      }
+    }
+  };
+
   const stopCamera = useCallback(() => {
+    if (autoFlashTimerRef.current) {
+      window.clearTimeout(autoFlashTimerRef.current);
+      autoFlashTimerRef.current = null;
+    }
     if (controlsRef.current) {
       try {
+        controlsRef.current.switchTorch?.(false).catch(() => {});
         controlsRef.current.stop();
       } catch {
         // ignore
@@ -66,6 +141,7 @@ export const ScannerOcrView: React.FC<ScannerOcrViewProps> = ({ syncTrigger, onO
       stream.getTracks().forEach((t) => t.stop());
       videoRef.current.srcObject = null;
     }
+    setTorchActive(false);
     setCameraActive(false);
   }, []);
 
@@ -113,6 +189,16 @@ export const ScannerOcrView: React.FC<ScannerOcrViewProps> = ({ syncTrigger, onO
         }
       );
       controlsRef.current = controls;
+
+      if (flashMode === 'TORCH') {
+        await applyTorch(true);
+      } else if (flashMode === 'AUTO') {
+        autoFlashTimerRef.current = window.setTimeout(async () => {
+          if (isCameraFrameDark()) {
+            await applyTorch(true);
+          }
+        }, 650);
+      }
     } catch (err) {
       setCameraActive(false);
       setErrorMsg(err instanceof Error ? err.message : 'Não foi possível iniciar a câmera.');
@@ -207,6 +293,30 @@ export const ScannerOcrView: React.FC<ScannerOcrViewProps> = ({ syncTrigger, onO
             </button>
           ) : (
             <>
+              <button
+                type="button"
+                onClick={() => handleFlashModeChange(flashMode === 'TORCH' ? 'OFF' : 'TORCH')}
+                className={`inline-flex items-center gap-2 px-3.5 py-2.5 text-sm font-medium rounded-lg min-h-[44px] ${
+                  flashMode === 'TORCH'
+                    ? 'bg-amber-500 text-slate-950'
+                    : 'bg-slate-800 text-white hover:bg-slate-700'
+                }`}
+              >
+                <Flashlight className="w-4 h-4" />
+                Lanterna (Tocha)
+              </button>
+              <button
+                type="button"
+                onClick={() => handleFlashModeChange(flashMode === 'AUTO' ? 'OFF' : 'AUTO')}
+                className={`inline-flex items-center gap-2 px-3.5 py-2.5 text-sm font-medium rounded-lg min-h-[44px] ${
+                  flashMode === 'AUTO'
+                    ? 'bg-sky-500 text-slate-950'
+                    : 'bg-slate-800 text-white hover:bg-slate-700'
+                }`}
+              >
+                <Zap className="w-4 h-4" />
+                Flash Auto {torchActive && flashMode === 'AUTO' ? '(Ativo)' : ''}
+              </button>
               <button
                 type="button"
                 onClick={captureOcrFrame}
