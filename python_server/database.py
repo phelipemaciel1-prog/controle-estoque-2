@@ -461,6 +461,7 @@ def init_db() -> None:
         conn.execute("ALTER TABLE oficina_attachments ADD COLUMN uploaded_by TEXT NOT NULL DEFAULT 'Sistema'")
     if "created_at" not in of_cols:
         conn.execute("ALTER TABLE oficina_attachments ADD COLUMN created_at TEXT NOT NULL DEFAULT ''")
+    conn.commit()
 
     for pref in conn.execute("SELECT user_id, value_json FROM user_preferences WHERE pref_key = 'visible_columns'").fetchall():
         try:

@@ -663,7 +663,7 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
       dataAvaliacao: eq.data_estoque || getTodayFormatted(),
       dataFinalizacao: '',
       cdd: eq.cdd || '',
-      osOrcamento: eq.os || '',
+      osOrcamento: '',
       rg: eq.rg,
       marca: eq.logomarca || '',
       modelo: eq.modelo || '',
