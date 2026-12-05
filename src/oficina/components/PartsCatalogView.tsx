@@ -19,6 +19,7 @@ import {
 interface PartsCatalogViewProps {
   parts: string[];
   config: AppConfig;
+  canManageParts?: boolean;
   onAddPart: (partName: string) => void;
   onRemovePart: (partName: string) => void;
   onUpdatePartStock: (partName: string, stock: PartStockInfo) => void;
@@ -27,6 +28,7 @@ interface PartsCatalogViewProps {
 export const PartsCatalogView: React.FC<PartsCatalogViewProps> = ({
   parts,
   config,
+  canManageParts = true,
   onAddPart,
   onRemovePart,
   onUpdatePartStock,
@@ -128,17 +130,19 @@ export const PartsCatalogView: React.FC<PartsCatalogViewProps> = ({
               <span>Lista de Compras</span>
             </button>
           )}
-          <button
-            onClick={() => {
-              setErrorMsg('');
-              setIsModalOpen(true);
-            }}
-            style={{ backgroundColor: 'var(--tec-button-bg)' }}
-            className="text-white px-3.5 py-1.5 rounded-lg font-medium text-xs flex items-center justify-center space-x-1.5 shadow-sm hover:opacity-95 transition"
-          >
-            <Plus className="w-3.5 h-3.5" />
-            <span>Nova Peça</span>
-          </button>
+          {canManageParts && (
+            <button
+              onClick={() => {
+                setErrorMsg('');
+                setIsModalOpen(true);
+              }}
+              style={{ backgroundColor: 'var(--tec-button-bg)' }}
+              className="text-white px-3.5 py-1.5 rounded-lg font-medium text-xs flex items-center justify-center space-x-1.5 shadow-sm hover:opacity-95 transition"
+            >
+              <Plus className="w-3.5 h-3.5" />
+              <span>Nova Peça</span>
+            </button>
+          )}
         </div>
       </div>
 
@@ -216,34 +220,39 @@ export const PartsCatalogView: React.FC<PartsCatalogViewProps> = ({
                     </p>
                   </div>
                 </div>
-                <button
-                  onClick={() => onRemovePart(part)}
-                  className="p-1.5 text-slate-300 hover:text-rose-600 hover:bg-rose-50 rounded-lg transition opacity-70 group-hover:opacity-100 shrink-0"
-                  title="Remover peça do catálogo"
-                >
-                  <Trash2 className="w-4 h-4" />
-                </button>
+                {canManageParts && (
+                  <button
+                    onClick={() => onRemovePart(part)}
+                    className="p-1.5 text-slate-300 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/40 rounded-lg transition opacity-70 group-hover:opacity-100 shrink-0"
+                    title="Remover peça do catálogo"
+                  >
+                    <Trash2 className="w-4 h-4" />
+                  </button>
+                )}
               </div>
 
               {features.partsInventory && (
-                <div className="pt-2.5 border-t border-slate-100 flex flex-wrap items-center justify-between gap-2 text-xs">
+                <div className="pt-2.5 border-t border-slate-100 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2 text-xs">
                   <div className="flex items-center space-x-1.5">
-                    <span className="font-bold text-slate-500">Qtd:</span>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        onUpdatePartStock(part, {
-                          ...stock,
-                          quantity: Math.max(0, stock.quantity - 1),
-                        })
-                      }
-                      className="w-6 h-6 rounded-lg bg-slate-100 hover:bg-slate-200 flex items-center justify-center text-slate-700"
-                    >
-                      <Minus className="w-3 h-3" />
-                    </button>
+                    <span className="font-bold text-slate-500 dark:text-slate-400">Qtd:</span>
+                    {canManageParts && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onUpdatePartStock(part, {
+                            ...stock,
+                            quantity: Math.max(0, stock.quantity - 1),
+                          })
+                        }
+                        className="w-6 h-6 rounded-lg bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 flex items-center justify-center text-slate-700 dark:text-slate-200"
+                      >
+                        <Minus className="w-3 h-3" />
+                      </button>
+                    )}
                     <input
                       type="number"
                       min={0}
+                      disabled={!canManageParts}
                       value={stock.quantity}
                       onChange={e =>
                         onUpdatePartStock(part, {
@@ -251,27 +260,30 @@ export const PartsCatalogView: React.FC<PartsCatalogViewProps> = ({
                           quantity: Math.max(0, Number(e.target.value) || 0),
                         })
                       }
-                      className="w-12 text-center bg-slate-50 border border-slate-200 rounded-lg py-0.5 font-extrabold text-slate-800 focus:outline-none focus:border-amber-500"
+                      className="w-12 text-center bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg py-0.5 font-extrabold text-slate-800 dark:text-slate-100 focus:outline-none focus:border-amber-500 disabled:opacity-70"
                     />
-                    <button
-                      type="button"
-                      onClick={() =>
-                        onUpdatePartStock(part, {
-                          ...stock,
-                          quantity: stock.quantity + 1,
-                        })
-                      }
-                      className="w-6 h-6 rounded-lg bg-slate-100 hover:bg-slate-200 flex items-center justify-center text-slate-700"
-                    >
-                      <Plus className="w-3 h-3" />
-                    </button>
+                    {canManageParts && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onUpdatePartStock(part, {
+                            ...stock,
+                            quantity: stock.quantity + 1,
+                          })
+                        }
+                        className="w-6 h-6 rounded-lg bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 flex items-center justify-center text-slate-700 dark:text-slate-200"
+                      >
+                        <Plus className="w-3 h-3" />
+                      </button>
+                    )}
                   </div>
 
                   <div className="flex items-center space-x-1.5">
-                    <span className="font-bold text-slate-500">Mín:</span>
+                    <span className="font-bold text-slate-500 dark:text-slate-400">Mín:</span>
                     <input
                       type="number"
                       min={0}
+                      disabled={!canManageParts}
                       value={stock.minStock}
                       onChange={e =>
                         onUpdatePartStock(part, {
@@ -279,18 +291,18 @@ export const PartsCatalogView: React.FC<PartsCatalogViewProps> = ({
                           minStock: Math.max(0, Number(e.target.value) || 0),
                         })
                       }
-                      className="w-12 text-center bg-slate-50 border border-slate-200 rounded-lg py-0.5 font-bold text-slate-700 focus:outline-none focus:border-amber-500"
+                      className="w-12 text-center bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg py-0.5 font-bold text-slate-700 dark:text-slate-200 focus:outline-none focus:border-amber-500 disabled:opacity-70"
                     />
                     {isZero ? (
-                      <span className="px-2 py-0.5 rounded bg-rose-100 text-rose-800 font-extrabold text-[10px]">
+                      <span className="px-2 py-0.5 rounded bg-rose-100 dark:bg-rose-950/60 text-rose-800 dark:text-rose-300 font-extrabold text-[10px]">
                         Zerado
                       </span>
                     ) : isLow ? (
-                      <span className="px-2 py-0.5 rounded bg-amber-100 text-amber-800 font-extrabold text-[10px]">
+                      <span className="px-2 py-0.5 rounded bg-amber-100 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300 font-extrabold text-[10px]">
                         Baixo
                       </span>
                     ) : (
-                      <span className="px-2 py-0.5 rounded bg-emerald-50 text-emerald-700 font-bold text-[10px] inline-flex items-center space-x-0.5">
+                      <span className="px-2 py-0.5 rounded bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300 font-bold text-[10px] inline-flex items-center space-x-0.5">
                         <PackageCheck className="w-3 h-3" />
                         <span>OK</span>
                       </span>
@@ -304,10 +316,10 @@ export const PartsCatalogView: React.FC<PartsCatalogViewProps> = ({
       </div>
 
       {/* Modal Cadastrar Peça */}
-      {isModalOpen && (
+      {isModalOpen && canManageParts && (
         <div className="fixed inset-0 bg-slate-900/60 backdrop-blur-sm z-50 flex items-center justify-center p-4">
-          <div className="bg-white rounded-2xl shadow-2xl w-full max-w-md overflow-hidden">
-            <div className="bg-[#17324f] text-white px-6 py-4 flex items-center justify-between">
+          <div className="bg-white dark:bg-slate-900 dark:border dark:border-slate-800 rounded-2xl shadow-2xl w-full max-w-md overflow-hidden">
+            <div style={{ backgroundColor: 'var(--tec-primary)' }} className="text-white px-6 py-4 flex items-center justify-between">
               <div>
                 <h3 className="text-lg font-bold">Cadastrar Nova Peça</h3>
                 <p className="text-xs text-amber-300">Adicione um novo item ao catálogo do checklist</p>
@@ -322,14 +334,14 @@ export const PartsCatalogView: React.FC<PartsCatalogViewProps> = ({
 
             <form onSubmit={handleCreatePart} className="p-6 space-y-4">
               {errorMsg && (
-                <div className="flex items-center space-x-2 text-xs font-bold text-rose-700 bg-rose-50 border border-rose-200 rounded-xl px-3 py-2">
+                <div className="flex items-center space-x-2 text-xs font-bold text-rose-700 dark:text-rose-200 bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 rounded-xl px-3 py-2">
                   <AlertCircle className="w-4 h-4 shrink-0" />
                   <span>{errorMsg}</span>
                 </div>
               )}
 
               <div>
-                <label className="block text-xs font-bold text-slate-600 uppercase mb-1">
+                <label className="block text-xs font-bold text-slate-600 dark:text-slate-400 uppercase mb-1">
                   Nome / Descrição da Peça
                 </label>
                 <input
@@ -341,16 +353,16 @@ export const PartsCatalogView: React.FC<PartsCatalogViewProps> = ({
                     setNewPartName(e.target.value);
                     if (errorMsg) setErrorMsg('');
                   }}
-                  className="w-full bg-slate-50 border border-slate-200 rounded-xl px-3.5 py-2.5 text-sm font-semibold text-slate-800 focus:outline-none focus:border-amber-500"
+                  className="w-full bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl px-3.5 py-2.5 text-sm font-semibold text-slate-800 dark:text-slate-100 focus:outline-none focus:border-amber-500"
                 />
               </div>
 
               <div>
-                <label className="block text-xs font-bold text-slate-600 uppercase mb-1">Categoria</label>
+                <label className="block text-xs font-bold text-slate-600 dark:text-slate-400 uppercase mb-1">Categoria</label>
                 <select
                   value={newPartCategory}
                   onChange={e => setNewPartCategory(e.target.value)}
-                  className="w-full bg-slate-50 border border-slate-200 rounded-xl px-3.5 py-2.5 text-sm font-semibold text-slate-800 focus:outline-none focus:border-amber-500"
+                  className="w-full bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl px-3.5 py-2.5 text-sm font-semibold text-slate-800 dark:text-slate-100 focus:outline-none focus:border-amber-500"
                 >
                   <option value="Geral">Componente Geral</option>
                   <option value="Refrigeração">Refrigeração &amp; Gás</option>
@@ -359,11 +371,11 @@ export const PartsCatalogView: React.FC<PartsCatalogViewProps> = ({
                 </select>
               </div>
 
-              <div className="flex items-center justify-end space-x-3 pt-4 border-t border-slate-100">
+              <div className="flex items-center justify-end space-x-3 pt-4 border-t border-slate-100 dark:border-slate-800">
                 <button
                   type="button"
                   onClick={() => setIsModalOpen(false)}
-                  className="px-4 py-2.5 rounded-xl text-sm font-bold text-slate-600 hover:bg-slate-100 transition"
+                  className="px-4 py-2.5 rounded-xl text-sm font-bold text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition"
                 >
                   Cancelar
                 </button>

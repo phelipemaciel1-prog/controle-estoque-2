@@ -9,6 +9,22 @@ export interface CameraZoomState {
   range: ZoomRange;
 }
 
+export interface ParsedQrPayload {
+  raw: string;
+  rg: string;
+  isStructured: boolean;
+  isOficinaQr: boolean;
+  osOrcamento?: string;
+  osReprocesso?: string;
+  tipoParecer?: string;
+  cdd?: string;
+  logo?: string;
+  modelo?: string;
+  etiqueta?: string;
+  statusObs?: string;
+  entrada?: string;
+}
+
 function getActiveVideoTrack(video: HTMLVideoElement | null): MediaStreamTrack | null {
   if (!video || !video.srcObject) return null;
   const stream = video.srcObject as MediaStream;
@@ -45,7 +61,9 @@ export async function applyCameraZoomConstraint(
   const track = getActiveVideoTrack(video);
   if (!track || typeof track.applyConstraints !== 'function') return false;
   try {
-    const caps = (typeof track.getCapabilities === 'function' ? track.getCapabilities() : {}) as MediaTrackCapabilities & {
+    const caps = (
+      typeof track.getCapabilities === 'function' ? track.getCapabilities() : {}
+    ) as MediaTrackCapabilities & {
       zoom?: { min?: number; max?: number };
     };
     if (!caps?.zoom || typeof caps.zoom.max !== 'number' || caps.zoom.max <= 1) {
@@ -63,8 +81,8 @@ export async function applyCameraZoomConstraint(
 }
 
 /**
- * Captures the center region of the video onto the canvas proportionally to digitalZoom,
- * upscaling small crops and boosting contrast in grayscale for crisp RG digit recognition.
+ * Captures the tight horizontal center strip matching the on-screen OCR guide box,
+ * scaled proportionally to digitalZoom with grayscale contrast enhancement.
  */
 export function captureZoomedOcrCanvas(
   video: HTMLVideoElement,
@@ -75,13 +93,14 @@ export function captureZoomedOcrCanvas(
   const vh = video.videoHeight || 720;
   const z = Math.max(1, Math.min(6, digitalZoom || 1));
 
-  const cropW = Math.max(160, Math.round(vw / z));
-  const cropH = Math.max(120, Math.round(vh / z));
+  // Match horizontal center target strip (~84% width, ~24% of cropped width in height)
+  const cropW = Math.max(220, Math.round((vw * 0.84) / z));
+  const cropH = Math.max(84, Math.min(Math.round(vh / z), Math.round(cropW * 0.24)));
   const sx = Math.max(0, Math.round((vw - cropW) / 2));
   const sy = Math.max(0, Math.round((vh - cropH) / 2));
 
-  // Ensure adequate pixel resolution for Tesseract even when heavily zoomed
-  const scale = cropW < 900 ? Math.min(2.5, 1000 / cropW) : 1;
+  // Ensure crisp pixel resolution for Tesseract
+  const scale = cropW < 960 ? Math.min(2.8, 1100 / cropW) : 1;
   const outW = Math.round(cropW * scale);
   const outH = Math.round(cropH * scale);
 
@@ -94,11 +113,11 @@ export function captureZoomedOcrCanvas(
   ctx.imageSmoothingQuality = 'high';
   ctx.drawImage(video, sx, sy, cropW, cropH, 0, 0, outW, outH);
 
-  // Subtle contrast + luminance stretch in grayscale to separate printed RG digits cleanly
+  // High-contrast grayscale stretch to isolate RG digits cleanly from metal/plastic glare
   try {
     const imgData = ctx.getImageData(0, 0, outW, outH);
     const data = imgData.data;
-    const contrast = 1.28;
+    const contrast = 1.35;
     const intercept = 128 * (1 - contrast);
     for (let i = 0; i < data.length; i += 4) {
       const lum = 0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2];
@@ -109,42 +128,47 @@ export function captureZoomedOcrCanvas(
     }
     ctx.putImageData(imgData, 0, 0);
   } catch {
-    // Ignore pixel-read errors if any
+    // Ignore pixel-read errors
   }
 }
 
+const LABEL_NOISE_REGEX =
+  /\b(MODELO|MARCA|LOGOMARCA|SERIE|SÉRIE|PATRIMONIO|PATRIMÔNIO|VOLTAGEM|TENSAO|TENSÃO|FREQUENCIA|FREQUÊNCIA|ETQ|ETIQUETA|CDD|STA|STATUS|AMBEV|REFRIMAXX|DATA|FABRICACAO|FABRICAÇÃO|CORRENTE|POTENCIA|POTÊNCIA|LITROS|CAPACIDADE|PESO|DIMENSOES|DIMENSÕES|CNPJ|BRASILIA|BRASÍLIA)\b/gi;
+
 /**
  * Extracts RG-focused text from raw OCR output:
+ * - Strips known plate label noise words first (MODELO, MARCA, SERIE, PATRIMONIO, AMBEV, etc.).
  * - Ignores purely alphabetic words (0 digits).
- * - Keeps tokens/words containing digits (including alphanumeric codes/RGs).
- * - Prioritizes classic RG patterns (e.g. 9-16 digits with optional -check digit) when present.
+ * - Prioritizes classic RG patterns (8-16 digits + optional -check digit) when present.
  */
 export function extractRgFocusedText(rawText: string): string {
   if (!rawText) return '';
 
-  // Normalize common OCR line breaks/delimiters while preserving hyphenated or alphanumeric tokens
-  const cleanedRaw = rawText
-    .replace(/[|[\]{}()<>«»"'`~^°]/g, ' ')
+  const strippedNoise = rawText
+    .replace(LABEL_NOISE_REGEX, ' ')
+    .replace(/\b\d{1,3}\s*(?:V|VAC|VDC|HZ|W|A|MA|KG|MM|CM|L)\b/gi, ' ')
+    .replace(/\b\d{1,2}[\/.-]\d{1,2}[\/.-]\d{2,4}\b/g, ' ');
+
+  const cleanedRaw = strippedNoise
+    .replace(/[|[\]{}()<>«»"'`~^°:;]/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
 
   if (!cleanedRaw) return '';
 
-  // Split into whitespace tokens, trim trailing/leading non-alphanumeric punctuation
   const rawTokens = cleanedRaw
     .split(/\s+/)
     .map((t) => t.replace(/^[^A-Za-z0-9]+|[^A-Za-z0-9]+$/g, '').trim())
     .filter(Boolean);
 
-  // Rule: ignore complete text/words without any digit; keep words/tokens that contain digits
+  // Rule: ignore pure words without digits; keep words/tokens that contain digits
   const tokensWithDigits = rawTokens.filter((tok) => /\d/.test(tok));
   if (tokensWithDigits.length === 0) {
     return '';
   }
 
-  // Also test joined adjacent digit fragments (e.g. "0001815195 0" or "0001815195 - 0")
-  const combinedText = tokensWithDigits.join(' ');
-  const hyphenFixMatch = combinedText.match(/\b(\d{7,16})\s*[-–]\s*(\d{1,2})\b/);
+  // Test joined adjacent digit fragments (e.g. "0001815195 - 0" or "0001815195-0")
+  const hyphenFixMatch = cleanedRaw.match(/\b(\d{7,16})\s*[-–]\s*(\d{1,2})\b/);
   if (hyphenFixMatch) {
     return `${hyphenFixMatch[1]}-${hyphenFixMatch[2]}`;
   }
@@ -154,33 +178,107 @@ export function extractRgFocusedText(rawText: string): string {
     const digitsOnly = tok.replace(/\D/g, '');
     let score = 0;
 
-    // Classic RG with check digit: 8-16 digits + "-" + 1-2 digits
-    if (/^\d{8,16}-\d{1,2}$/.test(tok)) score += 120;
-    // Pure long RG sequence (9 to 16 digits)
-    else if (/^\d{9,16}$/.test(tok)) score += 100;
-    // Medium numeric sequence (6 to 8 digits)
-    else if (/^\d{6,8}$/.test(tok)) score += 70;
-    // Alphanumeric code with at least 4 digits (e.g. TE123456, RG0019283, SN99182)
-    else if (/^[A-Za-z0-9-]{6,22}$/.test(tok) && digitsOnly.length >= 4) score += 55 + digitsOnly.length;
-    // Shorter numeric/alphanumeric token with digits
+    if (/^\d{8,16}-\d{1,2}$/.test(tok)) score += 130;
+    else if (/^\d{9,16}$/.test(tok)) score += 110;
+    else if (/^\d{6,8}$/.test(tok)) score += 75;
+    else if (/^[A-Za-z0-9-]{6,22}$/.test(tok) && digitsOnly.length >= 5) score += 55 + digitsOnly.length;
     else score += digitsOnly.length * 4;
 
-    // Penalize obvious date/time/voltage patterns (e.g. 12/04/2026, 220V, 60Hz, 12V)
-    if (/^\d{1,2}[\/.]\d{1,2}[\/.]\d{2,4}$/.test(tok)) score -= 80;
-    if (/^\d{2,3}(v|vac|vdc|hz|w|a|ma|kg|mm|cm)$/i.test(tok)) score -= 70;
-    if (digitsOnly.length <= 2 && !/^\d{1,2}$/.test(tok)) score -= 25;
+    if (/^\d{1,2}[\/.]\d{1,2}[\/.]\d{2,4}$/.test(tok)) score -= 90;
+    if (/^\d{2,3}(v|vac|vdc|hz|w|a|ma|kg|mm|cm)$/i.test(tok)) score -= 80;
+    if (digitsOnly.length <= 3) score -= 30;
 
     return { tok, digitsLen: digitsOnly.length, score };
   });
 
   scored.sort((a, b) => b.score - a.score || b.digitsLen - a.digitsLen);
 
-  // If the top candidate has a strong RG score (>= 65), return that clean RG directly
   if (scored[0] && scored[0].score >= 65) {
     return scored[0].tok;
   }
 
-  // Otherwise return useful digit-containing tokens joined (keeping words with numbers, dropping pure words)
   const useful = scored.filter((s) => s.score > 0).map((s) => s.tok);
-  return (useful.length > 0 ? useful : tokensWithDigits).slice(0, 4).join(' ');
+  return (useful.length > 0 ? useful : tokensWithDigits).slice(0, 3).join(' ');
+}
+
+/**
+ * Decodes both raw RG/barcode strings AND multiline structured QR codes generated by Estoque or Oficina (OS).
+ */
+export function parseScannedQrPayload(raw: string): ParsedQrPayload {
+  const trimmed = String(raw || '').trim();
+  const base: ParsedQrPayload = {
+    raw: trimmed,
+    rg: trimmed,
+    isStructured: false,
+    isOficinaQr: false,
+  };
+  if (!trimmed) return base;
+
+  const lines = trimmed
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+
+  if (lines.length === 1 && !/^(rg|os\s*or[cç]amento|os|etiqueta|logo|cdd)\s*:/i.test(lines[0])) {
+    return base;
+  }
+
+  let matchedAnyField = false;
+  for (const line of lines) {
+    const colonIdx = line.indexOf(':');
+    if (colonIdx <= 0) continue;
+    const rawKey = line
+      .slice(0, colonIdx)
+      .trim()
+      .toLowerCase()
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '');
+    const val = line.slice(colonIdx + 1).trim();
+    if (!val || val === '-') continue;
+
+    if (rawKey === 'rg') {
+      base.rg = val;
+      matchedAnyField = true;
+    } else if (rawKey.includes('os orcamento') || rawKey === 'os') {
+      base.osOrcamento = val;
+      base.isOficinaQr = true;
+      matchedAnyField = true;
+    } else if (rawKey.includes('os reprocesso') || rawKey.includes('reproc')) {
+      base.osReprocesso = val;
+      base.isOficinaQr = true;
+      matchedAnyField = true;
+    } else if (rawKey.includes('tipo/parecer') || rawKey.includes('parecer')) {
+      base.tipoParecer = val;
+      base.isOficinaQr = true;
+      matchedAnyField = true;
+    } else if (rawKey === 'cdd') {
+      base.cdd = val;
+      matchedAnyField = true;
+    } else if (rawKey === 'logo' || rawKey === 'marca') {
+      base.logo = val;
+      matchedAnyField = true;
+    } else if (rawKey === 'modelo') {
+      base.modelo = val;
+      matchedAnyField = true;
+    } else if (rawKey === 'etiqueta') {
+      base.etiqueta = val;
+      matchedAnyField = true;
+    } else if (rawKey.includes('status/obs') || rawKey.includes('status')) {
+      base.statusObs = val;
+      matchedAnyField = true;
+    } else if (rawKey === 'entrada') {
+      base.entrada = val;
+      matchedAnyField = true;
+    }
+  }
+
+  base.isStructured = matchedAnyField;
+  if ((!base.rg || base.rg === trimmed) && !matchedAnyField) {
+    const inlineRgMatch = trimmed.match(/\bRG\s*[:#-]?\s*([A-Za-z0-9-]{4,24})/i);
+    if (inlineRgMatch) {
+      base.rg = inlineRgMatch[1].trim();
+      base.isStructured = true;
+    }
+  }
+  return base;
 }

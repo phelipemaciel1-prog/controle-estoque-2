@@ -61,6 +61,10 @@ interface CompletedTableViewProps {
   onOpenQrLabel?: (order: ServiceOrder) => void;
   onOpenBatchQrLabels?: (orders: ServiceOrder[]) => void;
   onOpenWhatsApp?: (order: ServiceOrder) => void;
+  focusedRg?: string | null;
+  canEdit?: boolean;
+  canReopen?: boolean;
+  canDelete?: boolean;
 }
 
 type EditableField =
@@ -119,8 +123,24 @@ export const CompletedTableView: React.FC<CompletedTableViewProps> = ({
   onOpenQrLabel,
   onOpenBatchQrLabels,
   onOpenWhatsApp,
+  focusedRg,
+  canEdit = true,
+  canReopen = true,
+  canDelete = true,
 }) => {
-  const [searchQuery, setSearchQuery] = useState('');
+  const [searchQuery, setSearchQuery] = useState(focusedRg || '');
+  const prevFocusedRgRef = React.useRef<string | null | undefined>(focusedRg);
+
+  useEffect(() => {
+    if (focusedRg && focusedRg !== prevFocusedRgRef.current) {
+      setSearchQuery(focusedRg);
+      setCurrentPage(1);
+    } else if (!focusedRg && prevFocusedRgRef.current) {
+      setSearchQuery(prev => (prev === prevFocusedRgRef.current ? '' : prev));
+      setCurrentPage(1);
+    }
+    prevFocusedRgRef.current = focusedRg;
+  }, [focusedRg]);
 
   // Header filters
   const [filterDataAval, setFilterDataAval] = useState('');
@@ -430,6 +450,9 @@ export const CompletedTableView: React.FC<CompletedTableViewProps> = ({
     options: string[],
     displayNode: React.ReactNode
   ) => {
+    if (!canEdit) {
+      return <div className="px-1 -mx-1 py-0.5">{displayNode}</div>;
+    }
     const isEditing = editingCell?.id === order.id && editingCell?.field === field;
     const currentVal = String(order[field] || '');
     const mergedOptions =
@@ -445,7 +468,7 @@ export const CompletedTableView: React.FC<CompletedTableViewProps> = ({
           onKeyDown={e => {
             if (e.key === 'Escape') setEditingCell(null);
           }}
-          className="w-full min-w-[110px] bg-white border-2 border-emerald-500 rounded-md px-1.5 py-1 text-xs font-bold text-slate-900 shadow-sm focus:outline-none"
+          className="w-full min-w-[110px] bg-white dark:bg-slate-900 border-2 border-emerald-500 rounded-md px-1.5 py-1 text-xs font-bold text-slate-900 dark:text-slate-100 shadow-sm focus:outline-none"
         >
           <option value="">(Vazio)</option>
           {mergedOptions.map(opt => (
@@ -474,6 +497,9 @@ export const CompletedTableView: React.FC<CompletedTableViewProps> = ({
     displayNode: React.ReactNode,
     inputClass = 'w-24'
   ) => {
+    if (!canEdit) {
+      return <div className="px-1 -mx-1 py-0.5">{displayNode}</div>;
+    }
     const isEditing = editingCell?.id === order.id && editingCell?.field === field;
     if (isEditing) {
       if (field === 'dataAvaliacao' || field === 'dataFinalizacao') {
@@ -503,7 +529,7 @@ export const CompletedTableView: React.FC<CompletedTableViewProps> = ({
               setEditingCell(null);
             }
           }}
-          className={`${inputClass} bg-white border-2 border-emerald-500 rounded-md px-1.5 py-0.5 text-xs font-bold text-slate-900 shadow-sm focus:outline-none`}
+          className={`${inputClass} bg-white dark:bg-slate-900 border-2 border-emerald-500 rounded-md px-1.5 py-0.5 text-xs font-bold text-slate-900 dark:text-slate-100 shadow-sm focus:outline-none`}
         />
       );
     }
@@ -641,69 +667,75 @@ export const CompletedTableView: React.FC<CompletedTableViewProps> = ({
           </div>
 
           <div className="flex flex-wrap items-center gap-2 text-xs">
-            <span className="font-bold text-emerald-200">Alterar em massa:</span>
-            <select
-              value={bulkField}
-              onChange={e => {
-                setBulkField(e.target.value as keyof ServiceOrder);
-                setBulkValue('');
-              }}
-              className="bg-slate-800 border border-slate-600 rounded-lg px-2.5 py-1.5 text-white font-semibold focus:outline-none"
-            >
-              <option value="parecerTecnico">Parecer Técnico</option>
-              <option value="statusChecklist">Status Checklist</option>
-              <option value="statusOS">Status da OS</option>
-              <option value="situacaoAtual">Situação Atual</option>
-              {features.technicianAndTimeline && (
-                <option value="tecnicoResponsavel">Técnico Responsável</option>
-              )}
-              <option value="cdd">CDD</option>
-              <option value="marca">Logo</option>
-              <option value="dataFinalizacao">Data Finalização</option>
-            </select>
+            {canEdit && (
+              <>
+                <span className="font-bold text-emerald-200">Alterar em massa:</span>
+                <select
+                  value={bulkField}
+                  onChange={e => {
+                    setBulkField(e.target.value as keyof ServiceOrder);
+                    setBulkValue('');
+                  }}
+                  className="bg-slate-800 border border-slate-600 rounded-lg px-2.5 py-1.5 text-white font-semibold focus:outline-none"
+                >
+                  <option value="parecerTecnico">Parecer Técnico</option>
+                  <option value="statusChecklist">Status Checklist</option>
+                  <option value="statusOS">Status da OS</option>
+                  <option value="situacaoAtual">Situação Atual</option>
+                  {features.technicianAndTimeline && (
+                    <option value="tecnicoResponsavel">Técnico Responsável</option>
+                  )}
+                  <option value="cdd">CDD</option>
+                  <option value="marca">Logo</option>
+                  <option value="dataFinalizacao">Data Finalização</option>
+                </select>
 
-            {bulkOptions ? (
-              <select
-                value={bulkValue}
-                onChange={e => setBulkValue(e.target.value)}
-                className="bg-slate-800 border border-slate-600 rounded-lg px-2.5 py-1.5 text-white font-semibold max-w-[200px] focus:outline-none"
-              >
-                <option value="">Escolha o novo valor...</option>
-                {bulkOptions.map(opt => (
-                  <option key={opt} value={opt}>
-                    {opt}
-                  </option>
-                ))}
-              </select>
-            ) : bulkField === 'dataFinalizacao' ? (
-              <div className="w-36">
-                <DateInput value={bulkValue} onChange={setBulkValue} />
-              </div>
-            ) : (
-              <input
-                type="text"
-                placeholder="Digite o novo valor..."
-                value={bulkValue}
-                onChange={e => setBulkValue(e.target.value)}
-                className="bg-slate-800 border border-slate-600 rounded-lg px-2.5 py-1.5 text-white placeholder-slate-400 focus:outline-none w-40"
-              />
+                {bulkOptions ? (
+                  <select
+                    value={bulkValue}
+                    onChange={e => setBulkValue(e.target.value)}
+                    className="bg-slate-800 border border-slate-600 rounded-lg px-2.5 py-1.5 text-white font-semibold max-w-[200px] focus:outline-none"
+                  >
+                    <option value="">Escolha o novo valor...</option>
+                    {bulkOptions.map(opt => (
+                      <option key={opt} value={opt}>
+                        {opt}
+                      </option>
+                    ))}
+                  </select>
+                ) : bulkField === 'dataFinalizacao' ? (
+                  <div className="w-36">
+                    <DateInput value={bulkValue} onChange={setBulkValue} />
+                  </div>
+                ) : (
+                  <input
+                    type="text"
+                    placeholder="Digite o novo valor..."
+                    value={bulkValue}
+                    onChange={e => setBulkValue(e.target.value)}
+                    className="bg-slate-800 border border-slate-600 rounded-lg px-2.5 py-1.5 text-white placeholder-slate-400 focus:outline-none w-40"
+                  />
+                )}
+
+                <button
+                  onClick={handleApplyBulk}
+                  disabled={!bulkValue.trim()}
+                  className="px-3 py-1.5 bg-amber-500 hover:bg-amber-600 disabled:opacity-40 text-white rounded-lg font-bold transition"
+                >
+                  Aplicar
+                </button>
+              </>
             )}
 
-            <button
-              onClick={handleApplyBulk}
-              disabled={!bulkValue.trim()}
-              className="px-3 py-1.5 bg-amber-500 hover:bg-amber-600 disabled:opacity-40 text-white rounded-lg font-bold transition"
-            >
-              Aplicar
-            </button>
-
-            <button
-              onClick={() => onBulkReopen(selectedIds)}
-              className="px-3 py-1.5 bg-amber-600 hover:bg-amber-700 text-white rounded-lg font-bold flex items-center space-x-1 transition"
-            >
-              <RotateCcw className="w-3.5 h-3.5" />
-              <span>Reabrir</span>
-            </button>
+            {canReopen && (
+              <button
+                onClick={() => onBulkReopen(selectedIds)}
+                className="px-3 py-1.5 bg-amber-600 hover:bg-amber-700 text-white rounded-lg font-bold flex items-center space-x-1 transition"
+              >
+                <RotateCcw className="w-3.5 h-3.5" />
+                <span>Reabrir</span>
+              </button>
+            )}
 
             <button
               onClick={() => onPrintSelected(selectedOrders)}
@@ -738,13 +770,15 @@ export const CompletedTableView: React.FC<CompletedTableViewProps> = ({
               </button>
             )}
 
-            <button
-              onClick={() => onBulkDelete(selectedIds)}
-              className="px-3 py-1.5 bg-rose-600 hover:bg-rose-700 text-white rounded-lg font-bold flex items-center space-x-1 transition"
-            >
-              <Trash2 className="w-3.5 h-3.5" />
-              <span>Excluir</span>
-            </button>
+            {canDelete && (
+              <button
+                onClick={() => onBulkDelete(selectedIds)}
+                className="px-3 py-1.5 bg-rose-600 hover:bg-rose-700 text-white rounded-lg font-bold flex items-center space-x-1 transition"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                <span>Excluir</span>
+              </button>
+            )}
           </div>
         </div>
       )}
@@ -752,7 +786,7 @@ export const CompletedTableView: React.FC<CompletedTableViewProps> = ({
       {/* Mobile Cards (< md) */}
       <div className="md:hidden space-y-3" style={{ zoom: tableZoom / 100 } as React.CSSProperties}>
         {currentOrders.length === 0 ? (
-          <div className="bg-white rounded-2xl p-8 text-center text-slate-400 font-medium border border-slate-100">
+          <div className="bg-white dark:bg-slate-900 rounded-2xl p-8 text-center text-slate-400 font-medium border border-slate-100 dark:border-slate-800">
             Nenhuma ordem concluída encontrada.
           </div>
         ) : (
@@ -853,13 +887,15 @@ export const CompletedTableView: React.FC<CompletedTableViewProps> = ({
                         <QrCode className="w-4 h-4" />
                       </button>
                     )}
-                    <button
-                      onClick={() => onReopen(order)}
-                      className="px-2.5 py-1.5 bg-white border border-slate-200 hover:bg-amber-500 hover:text-white text-slate-700 rounded-lg text-xs font-bold flex items-center space-x-1"
-                    >
-                      <RotateCcw className="w-3.5 h-3.5" />
-                      <span>Reabrir</span>
-                    </button>
+                    {canReopen && (
+                      <button
+                        onClick={() => onReopen(order)}
+                        className="px-2.5 py-1.5 bg-white border border-slate-200 hover:bg-amber-500 hover:text-white text-slate-700 rounded-lg text-xs font-bold flex items-center space-x-1"
+                      >
+                        <RotateCcw className="w-3.5 h-3.5" />
+                        <span>Reabrir</span>
+                      </button>
+                    )}
                     <button
                       onClick={() => onViewSummary(order)}
                       className="p-2 bg-white border border-slate-200 hover:bg-emerald-600 hover:text-white text-slate-700 rounded-lg"
@@ -867,20 +903,24 @@ export const CompletedTableView: React.FC<CompletedTableViewProps> = ({
                     >
                       <Eye className="w-4 h-4" />
                     </button>
-                    <button
-                      onClick={() => onEdit(order)}
-                      className="p-2 bg-white border border-slate-200 hover:bg-amber-500 hover:text-white text-slate-700 rounded-lg"
-                      title="Editar"
-                    >
-                      <Edit2 className="w-4 h-4" />
-                    </button>
-                    <button
-                      onClick={() => onDelete(order.id)}
-                      className="p-2 bg-white border border-slate-200 hover:bg-rose-500 hover:text-white text-slate-700 rounded-lg"
-                      title="Excluir"
-                    >
-                      <Trash2 className="w-4 h-4" />
-                    </button>
+                    {canEdit && (
+                      <button
+                        onClick={() => onEdit(order)}
+                        className="p-2 bg-white border border-slate-200 hover:bg-amber-500 hover:text-white text-slate-700 rounded-lg"
+                        title="Editar"
+                      >
+                        <Edit2 className="w-4 h-4" />
+                      </button>
+                    )}
+                    {canDelete && (
+                      <button
+                        onClick={() => onDelete(order.id)}
+                        className="p-2 bg-white border border-slate-200 hover:bg-rose-500 hover:text-white text-slate-700 rounded-lg"
+                        title="Excluir"
+                      >
+                        <Trash2 className="w-4 h-4" />
+                      </button>
+                    )}
                   </div>
                 </div>
               </div>
@@ -1320,13 +1360,15 @@ export const CompletedTableView: React.FC<CompletedTableViewProps> = ({
                             <Paperclip className="w-3 h-3" />
                             <span>{attCount}</span>
                           </button>
-                          <button
-                            onClick={() => onReopen(order)}
-                            className="p-1.5 bg-white/90 border border-slate-200 hover:bg-amber-500 hover:text-white text-slate-600 rounded-lg transition"
-                            title="Reabrir OS (Voltar para Controle Geral)"
-                          >
-                            <RotateCcw className="w-4 h-4" />
-                          </button>
+                          {canReopen && (
+                            <button
+                              onClick={() => onReopen(order)}
+                              className="p-1.5 bg-white/90 border border-slate-200 hover:bg-amber-500 hover:text-white text-slate-600 rounded-lg transition"
+                              title="Reabrir OS (Voltar para Controle Geral)"
+                            >
+                              <RotateCcw className="w-4 h-4" />
+                            </button>
+                          )}
                           <button
                             onClick={() => onViewSummary(order)}
                             className="p-1.5 bg-white/90 border border-slate-200 hover:bg-emerald-600 hover:text-white text-slate-600 rounded-lg transition"
@@ -1334,20 +1376,24 @@ export const CompletedTableView: React.FC<CompletedTableViewProps> = ({
                           >
                             <Eye className="w-4 h-4" />
                           </button>
-                          <button
-                            onClick={() => onEdit(order)}
-                            className="p-1.5 bg-white/90 border border-slate-200 hover:bg-amber-500 hover:text-white text-slate-600 rounded-lg transition"
-                            title="Editar Completo"
-                          >
-                            <Edit2 className="w-4 h-4" />
-                          </button>
-                          <button
-                            onClick={() => onDelete(order.id)}
-                            className="p-1.5 bg-white/90 border border-slate-200 hover:bg-rose-500 hover:text-white text-slate-600 rounded-lg transition"
-                            title="Excluir"
-                          >
-                            <Trash2 className="w-4 h-4" />
-                          </button>
+                          {canEdit && (
+                            <button
+                              onClick={() => onEdit(order)}
+                              className="p-1.5 bg-white/90 border border-slate-200 hover:bg-amber-500 hover:text-white text-slate-600 rounded-lg transition"
+                              title="Editar Completo"
+                            >
+                              <Edit2 className="w-4 h-4" />
+                            </button>
+                          )}
+                          {canDelete && (
+                            <button
+                              onClick={() => onDelete(order.id)}
+                              className="p-1.5 bg-white/90 border border-slate-200 hover:bg-rose-500 hover:text-white text-slate-600 rounded-lg transition"
+                              title="Excluir"
+                            >
+                              <Trash2 className="w-4 h-4" />
+                            </button>
+                          )}
                         </div>
                       </td>
                     </tr>
@@ -1422,7 +1468,7 @@ export const CompletedTableView: React.FC<CompletedTableViewProps> = ({
             <button
               onClick={() => setCurrentPage(p => Math.min(totalPages, p + 1))}
               disabled={currentPage === totalPages}
-              className="p-1.5 bg-white border border-slate-200 rounded-lg text-slate-700 hover:bg-slate-100 disabled:opacity-40 disabled:cursor-not-allowed transition"
+              className="p-1.5 bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-lg text-slate-700 dark:text-slate-200 hover:bg-slate-100 disabled:opacity-40 disabled:cursor-not-allowed transition"
               title="Próxima Página"
             >
               <ChevronRight className="w-4 h-4" />
@@ -1430,7 +1476,7 @@ export const CompletedTableView: React.FC<CompletedTableViewProps> = ({
             <button
               onClick={() => setCurrentPage(totalPages)}
               disabled={currentPage === totalPages}
-              className="p-1.5 bg-white border border-slate-200 rounded-lg text-slate-700 hover:bg-slate-100 disabled:opacity-40 disabled:cursor-not-allowed transition"
+              className="p-1.5 bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-lg text-slate-700 dark:text-slate-200 hover:bg-slate-100 disabled:opacity-40 disabled:cursor-not-allowed transition"
               title="Última Página"
             >
               <ChevronsRight className="w-4 h-4" />

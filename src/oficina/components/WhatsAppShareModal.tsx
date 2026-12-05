@@ -48,7 +48,7 @@ export const WhatsAppShareModal: React.FC<WhatsAppShareModalProps> = ({
 
   return (
     <div className="no-print fixed inset-0 bg-slate-900/65 backdrop-blur-sm z-50 flex items-center justify-center p-3 sm:p-4">
-      <div className="bg-white rounded-2xl shadow-2xl w-full max-w-lg overflow-hidden">
+      <div className="bg-white dark:bg-slate-900 rounded-2xl shadow-2xl w-full max-w-lg overflow-hidden border border-transparent dark:border-slate-800">
         <div className="bg-emerald-700 text-white px-5 py-4 flex items-center justify-between">
           <div className="flex items-center space-x-2.5">
             <div className="w-9 h-9 bg-white/15 rounded-xl flex items-center justify-center">
@@ -70,9 +70,9 @@ export const WhatsAppShareModal: React.FC<WhatsAppShareModalProps> = ({
           </button>
         </div>
 
-        <div className="p-5 space-y-4 text-slate-700">
-          <div className="flex items-center justify-between bg-slate-50 border border-slate-200 rounded-xl px-3.5 py-2.5">
-            <label className="flex items-center space-x-2 text-xs font-bold text-slate-700 cursor-pointer">
+        <div className="p-5 space-y-4 text-slate-700 dark:text-slate-200">
+          <div className="flex items-center justify-between bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 rounded-xl px-3.5 py-2.5">
+            <label className="flex items-center space-x-2 text-xs font-bold text-slate-700 dark:text-slate-200 cursor-pointer">
               <input
                 type="checkbox"
                 checked={includeExtras}
@@ -84,18 +84,18 @@ export const WhatsAppShareModal: React.FC<WhatsAppShareModalProps> = ({
           </div>
 
           <div>
-            <label className="block text-[11px] font-bold text-slate-500 uppercase mb-1">
+            <label className="block text-[11px] font-bold text-slate-500 dark:text-slate-400 uppercase mb-1">
               Pré-visualização da Mensagem (editável antes de enviar)
             </label>
             <textarea
               rows={9}
               value={message}
               onChange={e => setMessage(e.target.value)}
-              className="w-full bg-slate-50 border border-slate-200 rounded-xl p-3 text-xs sm:text-sm font-mono text-slate-800 focus:outline-none focus:border-emerald-500"
+              className="w-full bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl p-3 text-xs sm:text-sm font-mono text-slate-800 dark:text-slate-100 focus:outline-none focus:border-emerald-500"
             />
           </div>
 
-          <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-end gap-2 pt-2 border-t border-slate-100">
+          <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-end gap-2 pt-2 border-t border-slate-100 dark:border-slate-800">
             <button
               type="button"
               onClick={handleCopy}

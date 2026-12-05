@@ -1,9 +1,11 @@
 import { AttachmentSlotKey, ServiceOrder, AppConfig } from '../types';
 import {
-  uploadServerAttachment,
+  uploadServerAttachmentFile,
   fetchServerAttachment,
   deleteServerAttachment,
   deleteAllServerOrderAttachments,
+  getServerAttachmentRawUrl,
+  fetchServerAttachmentList,
 } from './networkSync';
 
 const DB_NAME = 'oficina_tec_mov_db';
@@ -21,6 +23,14 @@ export interface StoredAttachmentRecord {
   mimeType: string;
   blob: Blob;
   uploadedAt: string;
+}
+
+export interface SaveAttachmentResult {
+  fileName: string;
+  mimeType: string;
+  size: number;
+  serverSynced: boolean;
+  serverError?: string;
 }
 
 export interface SerializedAttachmentRecord {
@@ -105,7 +115,7 @@ export function buildAttachmentFileName(
   const rawOs = (order.osOrcamento || order.osReprocesso || order.rg || 'SEM_OS').trim();
   const safeOs = rawOs.replace(/[^a-zA-Z0-9_-]/g, '') || 'SEM_OS';
   const extMatch = originalName.match(/\.([a-zA-Z0-9]+)$/);
-  const ext = extMatch ? extMatch[1].toLowerCase() : 'png';
+  const ext = extMatch ? extMatch[1].toLowerCase() : 'jpg';
   return `${safeOs}_${slot}.${ext}`;
 }
 
@@ -113,12 +123,87 @@ export function makeAttachmentId(orderId: string, slot: AttachmentSlotKey): stri
   return `${orderId}::${slot}`;
 }
 
+export async function compressImageForUpload(
+  blob: Blob,
+  fileName: string,
+  maxDimension = 1600,
+  quality = 0.82
+): Promise<{ blob: Blob; fileName: string; mimeType: string }> {
+  const mime = (blob.type || '').toLowerCase();
+  const isRasterImage =
+    mime.startsWith('image/') &&
+    !mime.includes('svg') &&
+    !mime.includes('gif');
+
+  if (!isRasterImage || typeof document === 'undefined') {
+    return { blob, fileName, mimeType: blob.type || 'application/octet-stream' };
+  }
+
+  try {
+    const objectUrl = URL.createObjectURL(blob);
+    try {
+      const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+        const el = new Image();
+        el.onload = () => resolve(el);
+        el.onerror = () => reject(new Error('Falha ao ler imagem para compressão.'));
+        el.src = objectUrl;
+      });
+
+      const w = img.naturalWidth || img.width;
+      const h = img.naturalHeight || img.height;
+      if (!w || !h) {
+        return { blob, fileName, mimeType: mime };
+      }
+
+      const scale = Math.min(1, maxDimension / Math.max(w, h));
+      const targetW = Math.max(1, Math.round(w * scale));
+      const targetH = Math.max(1, Math.round(h * scale));
+
+      // Skip re-encoding if already small and <= maxDimension
+      if (scale === 1 && blob.size <= 450 * 1024) {
+        return { blob, fileName, mimeType: mime };
+      }
+
+      const canvas = document.createElement('canvas');
+      canvas.width = targetW;
+      canvas.height = targetH;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) {
+        return { blob, fileName, mimeType: mime };
+      }
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(0, 0, targetW, targetH);
+      ctx.drawImage(img, 0, 0, targetW, targetH);
+
+      const compressedBlob = await new Promise<Blob | null>(resolve =>
+        canvas.toBlob(resolve, 'image/jpeg', quality)
+      );
+      if (!compressedBlob || compressedBlob.size >= blob.size) {
+        return { blob, fileName, mimeType: mime };
+      }
+      const nextName = fileName.replace(/\.[a-zA-Z0-9]+$/, '.jpg');
+      return {
+        blob: compressedBlob,
+        fileName: nextName.endsWith('.jpg') ? nextName : `${nextName}.jpg`,
+        mimeType: 'image/jpeg',
+      };
+    } finally {
+      URL.revokeObjectURL(objectUrl);
+    }
+  } catch {
+    return { blob, fileName, mimeType: blob.type || 'application/octet-stream' };
+  }
+}
+
 export async function saveAttachmentFile(
   orderId: string,
   slot: AttachmentSlotKey,
   fileName: string,
-  blob: Blob
-): Promise<void> {
+  blob: Blob,
+  rg = ''
+): Promise<SaveAttachmentResult> {
+  const prepared = await compressImageForUpload(blob, fileName);
+
   const db = await openDB();
   await new Promise<void>((resolve, reject) => {
     const tx = db.transaction(STORE_ATTACHMENTS, 'readwrite');
@@ -127,9 +212,9 @@ export async function saveAttachmentFile(
       id: makeAttachmentId(orderId, slot),
       orderId,
       slot,
-      fileName,
-      mimeType: blob.type || 'application/octet-stream',
-      blob,
+      fileName: prepared.fileName,
+      mimeType: prepared.mimeType,
+      blob: prepared.blob,
       uploadedAt: new Date().toISOString(),
     };
     store.put(record);
@@ -139,24 +224,29 @@ export async function saveAttachmentFile(
 
   // Also mirror to linked Windows/PC folder if user configured one
   try {
-    await writeBlobToLinkedFolder(fileName, blob);
+    await writeBlobToLinkedFolder(prepared.fileName, prepared.blob);
   } catch (err) {
     console.warn('Could not mirror attachment to linked local folder:', err);
   }
 
-  // Mirror to LAN shared server if available so other PCs on the network can open it
+  // Upload multipart FormData to shared LAN server
+  let serverSynced = false;
+  let serverError: string | undefined;
   try {
-    const dataUrl = await blobToBase64(blob);
-    await uploadServerAttachment(
-      orderId,
-      slot,
-      fileName,
-      blob.type || 'application/octet-stream',
-      dataUrl
-    );
-  } catch {
-    // offline / local-only mode
+    await uploadServerAttachmentFile(orderId, slot, prepared.fileName, prepared.blob, rg);
+    serverSynced = true;
+  } catch (err) {
+    serverSynced = false;
+    serverError = err instanceof Error ? err.message : 'Falha ao enviar anexo ao servidor.';
   }
+
+  return {
+    fileName: prepared.fileName,
+    mimeType: prepared.mimeType,
+    size: prepared.blob.size,
+    serverSynced,
+    serverError,
+  };
 }
 
 export async function getAttachmentFile(
@@ -173,7 +263,43 @@ export async function getAttachmentFile(
   });
   if (localRecord) return localRecord;
 
-  // Fallback: pull from shared LAN server if another PC attached it
+  // Fallback 1: direct raw binary fetch (fast, avoids large base64 JSON inflation)
+  try {
+    const rawUrl = getServerAttachmentRawUrl(orderId, slot, false);
+    const res = await fetch(rawUrl);
+    if (res.ok) {
+      const blob = await res.blob();
+      const mimeType = res.headers.get('content-type') || blob.type || 'application/octet-stream';
+      const disp = res.headers.get('content-disposition') || '';
+      const nameMatch = disp.match(/filename="?([^";]+)"?/i);
+      const fileName = nameMatch ? decodeURIComponent(nameMatch[1]) : `${orderId}_${slot}`;
+      const record: StoredAttachmentRecord = {
+        id: makeAttachmentId(orderId, slot),
+        orderId,
+        slot,
+        fileName,
+        mimeType,
+        blob,
+        uploadedAt: new Date().toISOString(),
+      };
+      try {
+        const writeDb = await openDB();
+        await new Promise<void>(resolve => {
+          const tx = writeDb.transaction(STORE_ATTACHMENTS, 'readwrite');
+          tx.objectStore(STORE_ATTACHMENTS).put(record);
+          tx.oncomplete = () => resolve();
+          tx.onerror = () => resolve();
+        });
+      } catch {
+        // ignore cache error
+      }
+      return record;
+    }
+  } catch {
+    // try JSON fallback below
+  }
+
+  // Fallback 2: JSON payload
   const remote = await fetchServerAttachment(orderId, slot);
   if (!remote) return null;
 
@@ -200,6 +326,8 @@ export async function getAttachmentFile(
     return null;
   }
 }
+
+export { fetchServerAttachmentList, getServerAttachmentRawUrl };
 
 export async function getAllAttachmentRecords(): Promise<StoredAttachmentRecord[]> {
   const db = await openDB();

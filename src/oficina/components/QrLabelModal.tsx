@@ -389,11 +389,17 @@ export const QrLabelModal: React.FC<QrLabelModalProps> = ({
         `}</style>
       )}
 
-      <div className="bg-white rounded-2xl shadow-2xl w-full max-w-5xl max-h-[94vh] flex flex-col overflow-hidden print-only-root">
+      <div className="bg-white dark:bg-slate-900 rounded-2xl shadow-2xl w-full max-w-5xl max-h-[94vh] flex flex-col overflow-hidden border border-transparent dark:border-slate-800 print-only-root">
         {/* Header Toolbar */}
-        <div className="no-print bg-[#17324f] text-white px-5 py-3.5 flex flex-wrap items-center justify-between gap-3 shrink-0">
+        <div
+          style={{ backgroundColor: 'var(--tec-primary)' }}
+          className="no-print text-white px-5 py-3.5 flex flex-wrap items-center justify-between gap-3 shrink-0"
+        >
           <div className="flex items-center space-x-2.5">
-            <div className="w-9 h-9 bg-amber-500 rounded-xl flex items-center justify-center shrink-0">
+            <div
+              style={{ backgroundColor: 'var(--tec-button-bg)' }}
+              className="w-9 h-9 rounded-xl flex items-center justify-center shrink-0"
+            >
               <QrCode className="w-5 h-5 text-white" />
             </div>
             <div>
@@ -468,7 +474,7 @@ export const QrLabelModal: React.FC<QrLabelModalProps> = ({
         </div>
 
         {/* Non-print Editor & Sheet Options */}
-        <div className="no-print bg-slate-50 border-b border-slate-200 px-5 py-3 space-y-3 shrink-0">
+        <div className="no-print bg-slate-50 dark:bg-slate-950/60 border-b border-slate-200 dark:border-slate-800 px-5 py-3 space-y-3 shrink-0">
           {iframePrintHint && (
             <div className="flex items-center justify-between gap-2 text-xs font-bold text-amber-900 bg-amber-100 border border-amber-300 rounded-xl px-3 py-2">
               <div className="flex items-center space-x-2">
@@ -488,7 +494,7 @@ export const QrLabelModal: React.FC<QrLabelModalProps> = ({
             </div>
           )}
           {orders.length > 10 && (
-            <div className="flex items-center space-x-2 text-xs font-bold text-amber-800 bg-amber-50 border border-amber-200 rounded-xl px-3 py-2">
+            <div className="flex items-center space-x-2 text-xs font-bold text-amber-800 dark:text-amber-300 bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 rounded-xl px-3 py-2">
               <AlertCircle className="w-4 h-4 text-amber-600 shrink-0" />
               <span>
                 O formato Pimaco 4083 comporta até 10 etiquetas por folha. Exibindo as primeiras 10 OS selecionadas.
@@ -499,7 +505,7 @@ export const QrLabelModal: React.FC<QrLabelModalProps> = ({
           <div className="flex flex-wrap items-center justify-between gap-3 text-xs">
             {/* Batch Apply Classification */}
             <div className="flex flex-wrap items-center gap-2">
-              <span className="font-bold text-slate-700 flex items-center space-x-1">
+              <span className="font-bold text-slate-700 dark:text-slate-200 flex items-center space-x-1">
                 <Tag className="w-3.5 h-3.5 text-amber-600" />
                 <span>Tipo/Parecer no QR:</span>
               </span>
@@ -508,7 +514,7 @@ export const QrLabelModal: React.FC<QrLabelModalProps> = ({
                   <select
                     value={batchClassification}
                     onChange={e => applyClassificationToAll(e.target.value)}
-                    className="bg-white border border-slate-300 rounded-lg px-2.5 py-1.5 font-semibold text-slate-800 focus:outline-none focus:border-amber-500"
+                    className="bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-lg px-2.5 py-1.5 font-semibold text-slate-800 dark:text-slate-100 focus:outline-none focus:border-amber-500"
                   >
                     <option value="">Aplicar mesmo tipo em todas...</option>
                     {classificationOptions.map(opt => (
@@ -523,12 +529,12 @@ export const QrLabelModal: React.FC<QrLabelModalProps> = ({
 
             {layoutMode === 'pimaco4083' && (
               <div className="flex flex-wrap items-center gap-3">
-                <label className="flex items-center space-x-1.5 font-bold text-slate-700">
+                <label className="flex items-center space-x-1.5 font-bold text-slate-700 dark:text-slate-200">
                   <span>Iniciar na etiqueta:</span>
                   <select
                     value={effectiveStartSlot}
                     onChange={e => setStartSlot(Number(e.target.value))}
-                    className="bg-white border border-slate-300 rounded-lg px-2 py-1 font-bold text-slate-900"
+                    className="bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-lg px-2 py-1 font-bold text-slate-900 dark:text-slate-100"
                   >
                     {Array.from({ length: maxStartSlot }, (_, i) => i + 1).map(pos => (
                       <option key={pos} value={pos}>
@@ -538,7 +544,7 @@ export const QrLabelModal: React.FC<QrLabelModalProps> = ({
                   </select>
                 </label>
 
-                <label className="flex items-center space-x-1.5 font-semibold text-slate-700 cursor-pointer">
+                <label className="flex items-center space-x-1.5 font-semibold text-slate-700 dark:text-slate-200 cursor-pointer">
                   <input
                     type="checkbox"
                     checked={showCutGuides}
@@ -558,22 +564,22 @@ export const QrLabelModal: React.FC<QrLabelModalProps> = ({
               return (
                 <div
                   key={draft.id}
-                  className="bg-white border border-slate-200 rounded-xl px-3 py-2 text-xs space-y-2"
+                  className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl px-3 py-2 text-xs space-y-2"
                 >
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="flex items-center space-x-2 min-w-0">
-                      <span className="w-5 h-5 rounded-full bg-slate-900 text-white font-bold text-[10px] flex items-center justify-center shrink-0">
+                      <span className="w-5 h-5 rounded-full bg-slate-900 dark:bg-slate-700 text-white font-bold text-[10px] flex items-center justify-center shrink-0">
                         {idx + 1}
                       </span>
-                      <span className="font-mono font-bold text-slate-900">
+                      <span className="font-mono font-bold text-slate-900 dark:text-slate-100">
                         OS {draft.osOrcamento || '-'}
                       </span>
                       <span className="text-slate-400">•</span>
-                      <span className="font-mono font-semibold text-slate-700">
+                      <span className="font-mono font-semibold text-slate-700 dark:text-slate-300">
                         RG {draft.rg || '-'}
                       </span>
                       <span className="text-slate-400">•</span>
-                      <span className="font-bold text-slate-800 truncate max-w-[120px]">
+                      <span className="font-bold text-slate-800 dark:text-slate-200 truncate max-w-[120px]">
                         {draft.logo || '-'}
                       </span>
                     </div>
@@ -590,7 +596,7 @@ export const QrLabelModal: React.FC<QrLabelModalProps> = ({
                             updateDraft(idx, { classification: e.target.value });
                           }
                         }}
-                        className="bg-slate-50 border border-slate-300 rounded-lg px-2 py-1 font-bold text-slate-800 text-[11px] max-w-[165px]"
+                        className="bg-slate-50 dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-lg px-2 py-1 font-bold text-slate-800 dark:text-slate-100 text-[11px] max-w-[165px]"
                       >
                         {classificationOptions.map(opt => (
                           <option key={opt} value={opt}>
@@ -605,7 +611,7 @@ export const QrLabelModal: React.FC<QrLabelModalProps> = ({
                         value={draft.classification}
                         onChange={e => updateDraft(idx, { classification: e.target.value })}
                         placeholder="Ex: SUCATA, TROCA DE PEÇA, HIGIENIZAÇÃO..."
-                        className="bg-amber-50/70 border border-amber-300 rounded-lg px-2.5 py-1 font-bold text-slate-900 text-[11px] w-44 focus:outline-none focus:border-amber-500"
+                        className="bg-amber-50/70 dark:bg-amber-950/30 border border-amber-300 dark:border-amber-700 rounded-lg px-2.5 py-1 font-bold text-slate-900 dark:text-amber-100 text-[11px] w-44 focus:outline-none focus:border-amber-500"
                       />
 
                       <button
@@ -614,7 +620,7 @@ export const QrLabelModal: React.FC<QrLabelModalProps> = ({
                         className={`px-2 py-1 rounded-lg border text-[11px] font-bold flex items-center space-x-1 ${
                           isExpanded
                             ? 'bg-slate-800 text-white border-slate-800'
-                            : 'bg-slate-100 text-slate-700 border-slate-200 hover:bg-slate-200'
+                            : 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 border-slate-200 dark:border-slate-700 hover:bg-slate-200 dark:hover:bg-slate-700'
                         }`}
                         title="Editar todos os campos desta etiqueta"
                       >
@@ -626,7 +632,7 @@ export const QrLabelModal: React.FC<QrLabelModalProps> = ({
                         type="button"
                         onClick={() => handleDownloadSingleQr(draft)}
                         disabled={!qrUrls[draft.id]}
-                        className="px-2 py-1 rounded-lg bg-slate-100 hover:bg-slate-200 disabled:opacity-40 text-slate-700 text-[11px] font-bold flex items-center space-x-1"
+                        className="px-2 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 disabled:opacity-40 text-slate-700 dark:text-slate-200 text-[11px] font-bold flex items-center space-x-1"
                         title="Baixar imagem PNG deste QR Code"
                       >
                         <Download className="w-3 h-3" />
@@ -712,11 +718,11 @@ export const QrLabelModal: React.FC<QrLabelModalProps> = ({
         </div>
 
         {/* Printable Preview Area */}
-        <div className="flex-1 overflow-auto bg-slate-200 p-4 print:bg-white print:p-0 print:overflow-visible">
+        <div className="flex-1 overflow-auto bg-slate-200 dark:bg-slate-950 p-4 print:bg-white print:p-0 print:overflow-visible">
           <div ref={printableRef}>
             {layoutMode === 'pimaco4083' ? (
               <div className="flex flex-col items-center print:block">
-                <p className="no-print text-[11px] font-bold text-slate-600 mb-2">
+                <p className="no-print text-[11px] font-bold text-slate-600 dark:text-slate-300 mb-2">
                   Dica de impressão: Na janela da impressora, selecione Papel <strong>Carta (Letter)</strong> e Escala <strong>100% (Tamanho real)</strong> sem margens.
                 </p>
                 {/* Exact Pimaco 4083 Carta Sheet: 215.9mm x 279.4mm; top 12.7mm; left 4mm; 2x5 of 101.6mm x 50.8mm; h-gap 5.2mm */}
@@ -787,14 +793,14 @@ export const QrLabelModal: React.FC<QrLabelModalProps> = ({
         </div>
 
         {/* Footer */}
-        <div className="no-print px-5 py-3 bg-white border-t border-slate-200 flex items-center justify-between text-xs shrink-0">
-          <span className="text-slate-500 font-semibold">
+        <div className="no-print px-5 py-3 bg-white dark:bg-slate-900 border-t border-slate-200 dark:border-slate-800 flex items-center justify-between text-xs shrink-0">
+          <span className="text-slate-500 dark:text-slate-400 font-semibold">
             Pimaco 4083: 50,8 × 101,6 mm (10 etiquetas/folha Carta)
           </span>
           <button
             type="button"
             onClick={onClose}
-            className="px-4 py-2 text-slate-600 hover:bg-slate-100 rounded-xl font-bold"
+            className="px-4 py-2 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-xl font-bold"
           >
             Fechar
           </button>

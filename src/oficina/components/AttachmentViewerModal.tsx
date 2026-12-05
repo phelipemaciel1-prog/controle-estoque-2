@@ -85,9 +85,12 @@ export const AttachmentViewerModal: React.FC<AttachmentViewerModalProps> = ({
 
   return (
     <div className="fixed inset-0 bg-slate-950/80 backdrop-blur-sm z-[70] flex items-center justify-center p-2 sm:p-4">
-      <div className="bg-white rounded-2xl shadow-2xl w-full max-w-5xl h-[92vh] flex flex-col overflow-hidden">
+      <div className="bg-white dark:bg-slate-900 rounded-2xl shadow-2xl w-full max-w-5xl h-[92vh] flex flex-col overflow-hidden border border-transparent dark:border-slate-800">
         {/* Header */}
-        <div className="bg-[#17324f] text-white px-4 sm:px-6 py-3.5 flex items-center justify-between gap-3">
+        <div
+          style={{ backgroundColor: 'var(--tec-primary)' }}
+          className="text-white px-4 sm:px-6 py-3.5 flex items-center justify-between gap-3"
+        >
           <div className="flex items-center space-x-2.5 min-w-0">
             <FileText className="w-5 h-5 text-amber-400 shrink-0" />
             <div className="min-w-0">
@@ -178,10 +181,10 @@ export const AttachmentViewerModal: React.FC<AttachmentViewerModalProps> = ({
               />
             </div>
           ) : objectUrl ? (
-            <div className="bg-white p-6 rounded-2xl text-center space-y-3 max-w-md">
+            <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-6 rounded-2xl text-center space-y-3 max-w-md">
               <FileText className="w-12 h-12 text-amber-500 mx-auto" />
-              <p className="text-sm font-bold text-slate-800">{resolvedName}</p>
-              <p className="text-xs text-slate-500">
+              <p className="text-sm font-bold text-slate-800 dark:text-slate-100">{resolvedName}</p>
+              <p className="text-xs text-slate-500 dark:text-slate-400">
                 Pré-visualização direta indisponível para este formato. Clique abaixo para baixar o arquivo.
               </p>
               <button

@@ -1,6 +1,7 @@
 import 'dotenv/config';
 import fs from 'node:fs';
 import http from 'node:http';
+import https from 'node:https';
 import os from 'node:os';
 import path from 'node:path';
 import AdmZip from 'adm-zip';
@@ -25,16 +26,20 @@ import {
 } from './server/auth.ts';
 import {
   createFullBackup,
+  createSyncSnapshotBackup,
   inspectBackupZip,
   restoreFromBackupBuffer,
   startBackupScheduler,
 } from './server/backup.ts';
 import {
   ALL_EQUIPMENT_COLUMNS,
+  APP_VERSION,
   DEFAULT_USER_COLUMNS,
   getDb,
+  recordAuditLog,
   syncEquipmentCatalogs,
 } from './server/db.ts';
+import { ensureLocalHttpsCertificate, getLanIpv4Addresses } from './server/httpsCert.ts';
 import {
   ensureTecDirectories,
   getTecPaths,
@@ -72,7 +77,7 @@ app.use(express.urlencoded({ extended: true, limit: '50mb' }));
 
 const uploadMemory = multer({
   storage: multer.memoryStorage(),
-  limits: { fileSize: 50 * 1024 * 1024 },
+  limits: { fileSize: 250 * 1024 * 1024 },
 });
 
 ensureTecDirectories();
@@ -80,6 +85,8 @@ getDb();
 
 const server = http.createServer(app);
 const wss = new WebSocketServer({ server, path: '/ws' });
+let httpsServer: https.Server | null = null;
+let wssHttps: WebSocketServer | null = null;
 
 function broadcastSync(domain: string, action: string, entityId?: string | number, actor?: string) {
   const payload = JSON.stringify({
@@ -93,6 +100,13 @@ function broadcastSync(domain: string, action: string, entityId?: string | numbe
   for (const client of wss.clients) {
     if (client.readyState === WebSocket.OPEN) {
       client.send(payload);
+    }
+  }
+  if (wssHttps) {
+    for (const client of wssHttps.clients) {
+      if (client.readyState === WebSocket.OPEN) {
+        client.send(payload);
+      }
     }
   }
 }
@@ -424,14 +438,74 @@ app.get('/api/equipments', authenticateMiddleware, requirePermission('view_stock
     items = db.prepare(`${itemsQuery} LIMIT ? OFFSET ?`).all(...params, pageSize, offset);
   }
 
-  // Global status KPI summary (active stock)
+  // Build non-status WHERE clause so status KPI cards match active search/CDD/condition/brand/tag/scrap/fiscal filters
+  const nonStatusWhereParts: string[] = ['e.is_active = 1'];
+  const nonStatusParams: unknown[] = [];
+  if (q) {
+    const normQ = q
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .toLowerCase();
+    const like = `%${normQ}%`;
+    nonStatusWhereParts.push('(NORM_PT(e.rg) LIKE ? OR NORM_PT(e.etiqueta) LIKE ? OR NORM_PT(e.modelo) LIKE ? OR NORM_PT(e.logomarca) LIKE ? OR NORM_PT(e.patrimonio) LIKE ? OR NORM_PT(e.descricao) LIKE ? OR NORM_PT(e.nf) LIKE ? OR NORM_PT(e.os) LIKE ? OR NORM_PT(e.hu) LIKE ? OR NORM_PT(e.tag_comment) LIKE ?)');
+    nonStatusParams.push(like, like, like, like, like, like, like, like, like, like);
+  }
+  if (cdd && cdd !== 'TODOS') {
+    nonStatusWhereParts.push('NORM_PT(e.cdd) = NORM_PT(?)');
+    nonStatusParams.push(cdd);
+  }
+  if (condicao && condicao !== 'TODOS') {
+    if (condicao === 'SEM_CONDICAO') {
+      nonStatusWhereParts.push("TRIM(COALESCE(e.condicao, '')) = ''");
+    } else {
+      nonStatusWhereParts.push('NORM_PT(e.condicao) = NORM_PT(?)');
+      nonStatusParams.push(condicao);
+    }
+  }
+  if (logomarca && logomarca !== 'TODOS') {
+    nonStatusWhereParts.push('NORM_PT(e.logomarca) = NORM_PT(?)');
+    nonStatusParams.push(logomarca);
+  }
+  if (tagFilter && tagFilter !== 'TODOS') {
+    if (tagFilter === 'MARCADOS') {
+      nonStatusWhereParts.push("TRIM(COALESCE(e.tag_type, '')) != ''");
+    } else if (tagFilter === 'SEM_MARCACAO') {
+      nonStatusWhereParts.push("TRIM(COALESCE(e.tag_type, '')) = ''");
+    } else {
+      nonStatusWhereParts.push('e.tag_type = ?');
+      nonStatusParams.push(tagFilter);
+    }
+  }
+  if (scrapOnly) {
+    nonStatusWhereParts.push(
+      "(NORM_PT(e.status) LIKE '%descart%' OR NORM_PT(e.status) LIKE '%sucat%' OR NORM_PT(e.condicao) LIKE '%sucat%')"
+    );
+  }
+  if (pendingFiscalOnly) {
+    nonStatusWhereParts.push(`(
+      NOT EXISTS (
+        SELECT 1 FROM fiscal_records fr1
+        WHERE fr1.equipment_rg = e.rg AND fr1.nf_type = 'RETORNO' AND fr1.status IN ('Conferida', 'Documento anexado', 'Emitida', 'Não se aplica')
+      )
+      OR NOT EXISTS (
+        SELECT 1 FROM fiscal_records fr2
+        WHERE fr2.equipment_rg = e.rg AND fr2.nf_type = 'ARMAZENAGEM' AND fr2.status IN ('Conferida', 'Documento anexado', 'Emitida', 'Não se aplica')
+      )
+    )`);
+  }
+  const nonStatusSql = nonStatusWhereParts.join(' AND ');
+
   const statusCounts = db
-    .prepare('SELECT status, COUNT(*) as count FROM equipments WHERE is_active = 1 GROUP BY status ORDER BY count DESC')
-    .all() as Array<{ status: string; count: number }>;
+    .prepare(`SELECT e.status, COUNT(*) as count FROM equipments e WHERE ${nonStatusSql} GROUP BY e.status ORDER BY count DESC`)
+    .all(...nonStatusParams) as Array<{ status: string; count: number }>;
 
   const cddCounts = db
-    .prepare('SELECT cdd, COUNT(*) as count FROM equipments WHERE is_active = 1 GROUP BY cdd ORDER BY cdd ASC')
-    .all() as Array<{ cdd: string; count: number }>;
+    .prepare(`SELECT e.cdd, COUNT(*) as count FROM equipments e WHERE ${nonStatusSql} GROUP BY e.cdd ORDER BY e.cdd ASC`)
+    .all(...nonStatusParams) as Array<{ cdd: string; count: number }>;
+
+  const filteredTotal = (
+    db.prepare(`SELECT COUNT(*) as c FROM equipments e WHERE ${nonStatusSql}`).get(...nonStatusParams) as { c: number }
+  ).c;
 
   const totalActive = (db.prepare('SELECT COUNT(*) as c FROM equipments WHERE is_active = 1').get() as { c: number }).c;
 
@@ -443,6 +517,7 @@ app.get('/api/equipments', authenticateMiddleware, requirePermission('view_stock
     totalPages: Math.max(1, Math.ceil(totalRow.total / pageSize)),
     summary: {
       totalActive,
+      filteredTotal,
       statusCounts,
       cddCounts,
     },
@@ -450,7 +525,7 @@ app.get('/api/equipments', authenticateMiddleware, requirePermission('view_stock
 });
 
 // Create single equipment
-app.post('/api/equipments', authenticateMiddleware, requirePermission('edit_stock'), (req: AuthenticatedRequest, res) => {
+app.post('/api/equipments', authenticateMiddleware, requireAnyPermission(['create_stock', 'edit_stock']), (req: AuthenticatedRequest, res) => {
   const db = getDb();
   const body = req.body as Record<string, unknown>;
   const rg = String(body.rg || '').trim();
@@ -549,20 +624,21 @@ app.post('/api/equipments', authenticateMiddleware, requirePermission('edit_stoc
     VALUES (?, 'CADASTRO_MANUAL', 'Equipamento cadastrado manualmente no TEC', ?, ?, ?, ?)
   `).run(rg, JSON.stringify({ cdd: body.cdd, status: body.status }), req.user!.id, req.user!.full_name, now);
 
+  recordAuditLog(db, {
+    module: 'ESTOQUE',
+    action: 'CADASTRO_EQUIPAMENTO',
+    entityRg: rg,
+    summary: `Equipamento RG ${rg} cadastrado manualmente (${String(body.modelo || '-')})`,
+    userId: req.user!.id,
+    userName: req.user!.full_name,
+  });
+
   broadcastSync('equipments', 'create', rg, req.user!.full_name);
   res.status(201).json({ rg });
 });
 
-// Single equipment technical sheet
-app.get('/api/equipments/:rg', authenticateMiddleware, requirePermission('view_stock'), (req: AuthenticatedRequest, res) => {
-  const db = getDb();
-  const rg = decodeURIComponent(String(req.params.rg));
+function getUnifiedRgData(db: ReturnType<typeof getDb>, rg: string) {
   const equipment = db.prepare('SELECT * FROM equipments WHERE rg = ?').get(rg);
-  if (!equipment) {
-    res.status(404).json({ error: `Equipamento RG ${rg} não encontrado.` });
-    return;
-  }
-
   const observations = db
     .prepare('SELECT * FROM observations WHERE equipment_rg = ? ORDER BY created_at DESC, id DESC')
     .all(rg);
@@ -584,15 +660,83 @@ app.get('/api/equipments/:rg', authenticateMiddleware, requirePermission('view_s
       ORDER BY s.scanned_at DESC
     `)
     .all(rg);
+  const exits = db
+    .prepare('SELECT * FROM exit_history WHERE equipment_rg = ? ORDER BY created_at DESC')
+    .all(rg);
 
-  res.json({
-    equipment,
+  let oficinaOrders: Array<Record<string, unknown>> = [];
+  const ordersRow = db.prepare("SELECT value_json FROM oficina_state WHERE key = 'orders'").get() as
+    | { value_json: string }
+    | undefined;
+  if (ordersRow) {
+    try {
+      const parsed = JSON.parse(ordersRow.value_json);
+      if (Array.isArray(parsed)) {
+        const targetNorm = rg.replace(/[^a-zA-Z0-9]/g, '').toUpperCase();
+        oficinaOrders = parsed.filter((o) => {
+          const orderRg = String((o as Record<string, unknown>)?.rg || '').trim();
+          const orderNorm = orderRg.replace(/[^a-zA-Z0-9]/g, '').toUpperCase();
+          return orderRg === rg || (targetNorm && orderNorm === targetNorm);
+        });
+      }
+    } catch {
+      // ignore invalid json
+    }
+  }
+
+  const orderIds = oficinaOrders.map((o) => String(o.id || '')).filter(Boolean);
+  let oficinaAttachments: Array<Record<string, unknown>> = [];
+  if (orderIds.length > 0) {
+    const placeholders = orderIds.map(() => '?').join(',');
+    oficinaAttachments = db
+      .prepare(
+        `SELECT order_id, slot, file_name, mime_type, size_bytes, uploaded_at, rg, uploaded_by FROM oficina_attachments WHERE order_id IN (${placeholders}) OR rg = ? ORDER BY uploaded_at DESC`
+      )
+      .all(...orderIds, rg) as Array<Record<string, unknown>>;
+  } else {
+    oficinaAttachments = db
+      .prepare(
+        'SELECT order_id, slot, file_name, mime_type, size_bytes, uploaded_at, rg, uploaded_by FROM oficina_attachments WHERE rg = ? ORDER BY uploaded_at DESC'
+      )
+      .all(rg) as Array<Record<string, unknown>>;
+  }
+
+  return {
+    equipment: equipment || null,
     observations,
     movements,
     attachments,
     fiscalRecords,
     inventoryHistory,
-  });
+    exits,
+    oficinaOrders,
+    oficinaAttachments,
+  };
+}
+
+// Unified RG Prontuario (Stock + Oficina + Attachments)
+app.get('/api/equipments/:rg/unified', authenticateMiddleware, requireAnyPermission(['view_stock', 'view_oficina']), (req, res) => {
+  const db = getDb();
+  const rg = decodeURIComponent(String(req.params.rg)).trim();
+  const data = getUnifiedRgData(db, rg);
+  if (!data.equipment && data.oficinaOrders.length === 0) {
+    res.status(404).json({ error: `Nenhum registro encontrado para o RG ${rg}.` });
+    return;
+  }
+  res.json(data);
+});
+
+// Single equipment technical sheet
+app.get('/api/equipments/:rg', authenticateMiddleware, requirePermission('view_stock'), (req: AuthenticatedRequest, res) => {
+  const db = getDb();
+  const rg = decodeURIComponent(String(req.params.rg));
+  const data = getUnifiedRgData(db, rg);
+  if (!data.equipment) {
+    res.status(404).json({ error: `Equipamento RG ${rg} não encontrado.` });
+    return;
+  }
+
+  res.json(data);
 });
 
 // Update single equipment
@@ -688,6 +832,15 @@ app.put('/api/equipments/:rg', authenticateMiddleware, requirePermission('edit_s
       INSERT INTO movement_logs (equipment_rg, action_type, summary, details_json, user_id, user_name, created_at)
       VALUES (?, 'EDICAO_TEC', ?, ?, ?, ?, ?)
     `).run(rg, summaryText, JSON.stringify(changes), req.user!.id, req.user!.full_name, now);
+    recordAuditLog(db, {
+      module: 'ESTOQUE',
+      action: 'EDICAO_EQUIPAMENTO',
+      entityRg: rg,
+      summary: summaryText,
+      details: changes,
+      userId: req.user!.id,
+      userName: req.user!.full_name,
+    });
   }
 
   broadcastSync('equipments', 'update', rg, req.user!.full_name);
@@ -827,7 +980,7 @@ app.post(
 app.post(
   '/api/equipments/batch-delete',
   authenticateMiddleware,
-  requireAnyPermission(['edit_stock', 'batch_edit']),
+  requireAnyPermission(['delete_stock', 'batch_edit']),
   (req: AuthenticatedRequest, res) => {
     const { rgs } = req.body as { rgs?: string[] };
     if (!Array.isArray(rgs) || rgs.length === 0) {
@@ -855,6 +1008,14 @@ app.post(
     });
 
     tx();
+    recordAuditLog(db, {
+      module: 'ESTOQUE',
+      action: 'EXCLUSAO_LOTE',
+      summary: `${deletedCount} equipamento(s) excluído(s) do painel de estoque`,
+      details: { rgs },
+      userId: req.user!.id,
+      userName: req.user!.full_name,
+    });
     broadcastSync('equipments', 'batch_delete', deletedCount, req.user!.full_name);
     res.json({ ok: true, deletedCount });
   }
@@ -1222,9 +1383,24 @@ app.post(
 
     try {
       const db = getDb();
+      const autoBackup = createSyncSnapshotBackup(
+        db,
+        req.user!.full_name,
+        `Backup automático pré-importação (${file.originalname})`
+      );
       const result = createLogSmartImportVersion(db, file.buffer, file.originalname, req.user!.full_name);
+      recordAuditLog(db, {
+        module: 'IMPORTACAO',
+        action: 'IMPORTACAO_PLANILHA',
+        entityId: result.versionId,
+        summary: `Planilha "${file.originalname}" importada (v${result.versionNumber}) com backup automático ${autoBackup.filename}`,
+        details: result.summary,
+        userId: req.user!.id,
+        userName: req.user!.full_name,
+      });
       broadcastSync('imports', 'upload', result.versionId, req.user!.full_name);
-      res.status(201).json(result);
+      broadcastSync('backups', 'create', autoBackup.filename, req.user!.full_name);
+      res.status(201).json({ ...result, autoBackupFilename: autoBackup.filename });
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Erro ao processar planilha.' });
     }
@@ -1397,17 +1573,17 @@ app.get('/api/inventories/:id', authenticateMiddleware, requirePermission('view_
     .prepare('SELECT * FROM inventory_scans WHERE inventory_id = ? ORDER BY scanned_at DESC, id DESC')
     .all(id) as Array<Record<string, unknown>>;
 
-  const scannedRgSet = new Set<string>();
-  const duplicateAttempts: string[] = [];
-  for (const s of scans) {
-    const rg = String(s.rg);
-    if (scannedRgSet.has(rg)) duplicateAttempts.push(rg);
-    scannedRgSet.add(rg);
-  }
+  const duplicateLogs = db
+    .prepare('SELECT * FROM inventory_duplicate_logs WHERE inventory_id = ? ORDER BY attempted_at DESC, id DESC')
+    .all(id) as Array<Record<string, unknown>>;
+
+  const confirmedScans = scans.filter((s) => s.review_status !== 'PARA_CONFERIR' && s.review_status !== 'DESCARTADO');
+  const reviewQueue = scans.filter((s) => s.review_status === 'PARA_CONFERIR');
+  const scannedRgSet = new Set<string>(confirmedScans.map((s) => String(s.rg)));
 
   const missingEquipments = expectedEquipments.filter((eq) => !scannedRgSet.has(String(eq.rg)));
   const foundEquipments = expectedEquipments.filter((eq) => scannedRgSet.has(String(eq.rg)));
-  const unregisteredScans = scans.filter((s) => s.scan_status === 'NAO_CADASTRADO');
+  const unregisteredScans = confirmedScans.filter((s) => s.scan_status === 'NAO_CADASTRADO');
 
   res.json({
     inventory: inv,
@@ -1416,9 +1592,12 @@ app.get('/api/inventories/:id', authenticateMiddleware, requirePermission('view_
       found: foundEquipments.length,
       missing: missingEquipments.length,
       unregistered: unregisteredScans.length,
-      duplicates: duplicateAttempts.length,
+      pendingReview: reviewQueue.length,
+      duplicates: duplicateLogs.length,
     },
-    scans,
+    scans: confirmedScans,
+    reviewQueue,
+    duplicateLogs,
     missingEquipments,
     foundEquipments,
     unregisteredScans,
@@ -1443,15 +1622,61 @@ app.put('/api/inventories/:id/status', authenticateMiddleware, requirePermission
   res.json({ ok: true });
 });
 
+function parseScannedCodeInput(rawCode: string): string {
+  const trimmed = String(rawCode || '').trim();
+  if (!trimmed) return '';
+  // Support legacy Oficina QR label payloads ("OS Orçamento: ...\nRG: 0001815195-0\n...")
+  const rgLineMatch = trimmed.match(/(?:^|\n|\r)\s*RG\s*[:=-]\s*([^\n\r]+)/i);
+  if (rgLineMatch && rgLineMatch[1]) {
+    const val = rgLineMatch[1].trim();
+    if (val && val !== '-') return val;
+  }
+  return trimmed;
+}
+
+function findClosestEquipmentsByRg(db: ReturnType<typeof getDb>, code: string) {
+  const cleanDigits = code.replace(/[^a-zA-Z0-9]/g, '').toUpperCase();
+  if (cleanDigits.length < 3) return [];
+  const rows = db
+    .prepare('SELECT rg, cdd, logomarca, modelo, etiqueta, status, condicao FROM equipments WHERE is_active = 1')
+    .all() as Array<Record<string, unknown>>;
+  const scored: Array<{ eq: Record<string, unknown>; score: number }> = [];
+  for (const r of rows) {
+    const rRg = String(r.rg || '').replace(/[^a-zA-Z0-9]/g, '').toUpperCase();
+    const rEtiq = String(r.etiqueta || '').replace(/[^a-zA-Z0-9]/g, '').toUpperCase();
+    let score = 0;
+    if (rRg === cleanDigits || rEtiq === cleanDigits) score = 100;
+    else if (rRg.includes(cleanDigits) || cleanDigits.includes(rRg)) score = 80;
+    else if (cleanDigits.length >= 4 && rRg.endsWith(cleanDigits.slice(-5))) score = 70;
+    else if (cleanDigits.length >= 4 && rEtiq.includes(cleanDigits)) score = 65;
+    else {
+      // shared prefix/suffix
+      let common = 0;
+      const minLen = Math.min(rRg.length, cleanDigits.length);
+      for (let i = 0; i < minLen; i++) {
+        if (rRg[i] === cleanDigits[i]) common++;
+      }
+      if (common >= Math.max(4, minLen - 2)) score = 45 + common;
+    }
+    if (score >= 45) scored.push({ eq: r, score });
+  }
+  scored.sort((a, b) => b.score - a.score);
+  return scored.slice(0, 6).map((s) => s.eq);
+}
+
 app.post('/api/inventories/:id/scan', authenticateMiddleware, requirePermission('run_inventory'), (req: AuthenticatedRequest, res) => {
   const id = Number(req.params.id);
-  const { rg, read_method, found_cdd, notes } = req.body as {
+  const { rg, read_method, found_cdd, notes, allowUnregistered, reviewOnly, overrideDuplicate, overrideReason } = req.body as {
     rg?: string;
-    read_method?: 'CODIGO_BARRAS' | 'OCR' | 'MANUAL';
+    read_method?: 'CODIGO_BARRAS' | 'QR_CODE' | 'OCR' | 'MANUAL';
     found_cdd?: string;
     notes?: string;
+    allowUnregistered?: boolean;
+    reviewOnly?: boolean;
+    overrideDuplicate?: boolean;
+    overrideReason?: string;
   };
-  const cleanCode = String(rg || '').trim();
+  const cleanCode = parseScannedCodeInput(String(rg || ''));
   if (!cleanCode) {
     res.status(400).json({ error: 'Informe o RG ou código de etiqueta lido.' });
     return;
@@ -1468,37 +1693,124 @@ app.post('/api/inventories/:id/scan', authenticateMiddleware, requirePermission(
     return;
   }
 
-  // Lookup by RG or Etiqueta
-  const eq = db
-    .prepare('SELECT * FROM equipments WHERE is_active = 1 AND (rg = ? OR etiqueta = ?)')
-    .get(cleanCode, cleanCode) as Record<string, unknown> | undefined;
+  const normClean = cleanCode.replace(/[^a-zA-Z0-9]/g, '').toUpperCase();
+  const eq =
+    (db.prepare('SELECT * FROM equipments WHERE is_active = 1 AND (rg = ? OR etiqueta = ?)').get(cleanCode, cleanCode) as
+      | Record<string, unknown>
+      | undefined) ||
+    (normClean.length >= 4
+      ? (db
+          .prepare("SELECT * FROM equipments WHERE is_active = 1 AND (REPLACE(UPPER(rg), '-', '') = ? OR REPLACE(UPPER(etiqueta), '-', '') = ?)")
+          .get(normClean, normClean) as Record<string, unknown> | undefined)
+      : undefined);
+
+  if (!eq && !allowUnregistered && !reviewOnly) {
+    const closestMatches = findClosestEquipmentsByRg(db, cleanCode);
+    res.status(404).json({
+      notFound: true,
+      scannedCode: cleanCode,
+      error: `RG/Etiqueta "${cleanCode}" não encontrado no cadastro do Estoque.`,
+      closestMatches,
+    });
+    return;
+  }
+
   const resolvedRg = eq ? String(eq.rg) : cleanCode;
+  const now = new Date().toISOString();
 
   const existingScan = db
-    .prepare('SELECT * FROM inventory_scans WHERE inventory_id = ? AND rg = ?')
+    .prepare("SELECT * FROM inventory_scans WHERE inventory_id = ? AND rg = ? AND review_status NOT IN ('DESCARTADO')")
     .get(id, resolvedRg) as Record<string, unknown> | undefined;
 
   if (existingScan) {
-    res.status(409).json({
-      duplicate: true,
-      error: `Equipamento RG ${resolvedRg} já foi bipado neste inventário por ${existingScan.scanned_by} em ${new Date(String(existingScan.scanned_at)).toLocaleString('pt-BR')}.`,
-      existingScan,
+    const canOverride =
+      req.user!.role === 'ADMINISTRADOR' ||
+      req.user!.role === 'SUPERVISOR' ||
+      req.user!.permissions.includes('approve_inventory');
+
+    if (!overrideDuplicate || !canOverride) {
+      db.prepare(`
+        INSERT INTO inventory_duplicate_logs (inventory_id, rg, first_scanned_by, first_scanned_at, attempted_by, attempted_at, was_overridden, override_reason)
+        VALUES (?, ?, ?, ?, ?, ?, 0, '')
+      `).run(id, resolvedRg, String(existingScan.scanned_by), String(existingScan.scanned_at), req.user!.full_name, now);
+
+      db.prepare(
+        'UPDATE inventory_scans SET duplicate_count = COALESCE(duplicate_count, 0) + 1, last_duplicate_at = ?, last_duplicate_by = ? WHERE id = ?'
+      ).run(now, req.user!.full_name, existingScan.id);
+
+      broadcastSync('inventories', 'duplicate_attempt', id, req.user!.full_name);
+
+      res.status(409).json({
+        duplicate: true,
+        canOverride,
+        error: `DUPLICIDADE BLOQUEADA: Equipamento RG ${resolvedRg} já foi bipado por ${existingScan.scanned_by} em ${new Date(String(existingScan.scanned_at)).toLocaleString('pt-BR')}.`,
+        existingScan,
+        equipment: eq || null,
+      });
+      return;
+    }
+
+    if (!String(overrideReason || '').trim()) {
+      res.status(400).json({ error: 'Informe a justificativa para liberar a releitura autorizada.' });
+      return;
+    }
+
+    db.prepare(`
+      INSERT INTO inventory_duplicate_logs (inventory_id, rg, first_scanned_by, first_scanned_at, attempted_by, attempted_at, was_overridden, override_reason)
+      VALUES (?, ?, ?, ?, ?, ?, 1, ?)
+    `).run(
+      id,
+      resolvedRg,
+      String(existingScan.scanned_by),
+      String(existingScan.scanned_at),
+      req.user!.full_name,
+      now,
+      String(overrideReason || '').trim()
+    );
+
+    db.prepare(
+      'UPDATE inventory_scans SET duplicate_count = COALESCE(duplicate_count, 0) + 1, last_duplicate_at = ?, last_duplicate_by = ?, override_reason = ?, notes = ? WHERE id = ?'
+    ).run(
+      now,
+      req.user!.full_name,
+      String(overrideReason || '').trim(),
+      [String(existingScan.notes || ''), `Releitura autorizada: ${String(overrideReason || '').trim()}`]
+        .filter(Boolean)
+        .join(' | '),
+      existingScan.id
+    );
+
+    recordAuditLog(db, {
+      module: 'INVENTARIO',
+      action: 'DUPLICIDADE_AUTORIZADA',
+      entityRg: resolvedRg,
+      entityId: id,
+      summary: `Releitura autorizada no inventário ${inv.code}: ${String(overrideReason || '').trim()}`,
+      userId: req.user!.id,
+      userName: req.user!.full_name,
+    });
+    broadcastSync('inventories', 'scan', id, req.user!.full_name);
+    res.json({
+      scanId: Number(existingScan.id),
+      rg: resolvedRg,
+      scanStatus: String(existingScan.scan_status),
+      overriddenDuplicate: true,
       equipment: eq || null,
     });
     return;
   }
 
-  const now = new Date().toISOString();
   const scanStatus = eq
     ? inv.cdd_filter !== 'TODOS' && String(eq.cdd) !== String(inv.cdd_filter)
       ? 'DIVERGENTE'
       : 'ENCONTRADO'
     : 'NAO_CADASTRADO';
+  const reviewStatus = reviewOnly ? 'PARA_CONFERIR' : eq ? 'CONFIRMADO' : 'NAO_CADASTRADO_CONFIRMADO';
 
   const info = db
     .prepare(`
-      INSERT INTO inventory_scans (inventory_id, rg, scan_status, read_method, found_cdd, notes, scanned_by, scanned_at, resolved_action)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'PENDENTE')
+      INSERT INTO inventory_scans (inventory_id, rg, scan_status, read_method, found_cdd, notes, scanned_by, scanned_at, resolved_action, review_status)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'PENDENTE', ?)
     `)
     .run(
       id,
@@ -1508,10 +1820,11 @@ app.post('/api/inventories/:id/scan', authenticateMiddleware, requirePermission(
       found_cdd || (eq ? String(eq.cdd) : ''),
       String(notes || '').trim(),
       req.user!.full_name,
-      now
+      now,
+      reviewStatus
     );
 
-  if (eq) {
+  if (eq && reviewStatus === 'CONFIRMADO') {
     db.prepare(`
       INSERT INTO movement_logs (equipment_rg, action_type, summary, details_json, user_id, user_name, created_at)
       VALUES (?, 'INVENTARIO_LEITURA', ?, ?, ?, ?, ?)
@@ -1525,14 +1838,83 @@ app.post('/api/inventories/:id/scan', authenticateMiddleware, requirePermission(
     );
   }
 
+  recordAuditLog(db, {
+    module: 'INVENTARIO',
+    action: reviewStatus === 'PARA_CONFERIR' ? 'LEITURA_PARA_CONFERIR' : 'LEITURA_INVENTARIO',
+    entityRg: resolvedRg,
+    entityId: id,
+    summary: `Leitura "${resolvedRg}" (${scanStatus} / ${reviewStatus}) via ${read_method || 'MANUAL'}`,
+    userId: req.user!.id,
+    userName: req.user!.full_name,
+  });
+
   broadcastSync('inventories', 'scan', id, req.user!.full_name);
   res.status(201).json({
     scanId: Number(info.lastInsertRowid),
     rg: resolvedRg,
     scanStatus,
+    reviewStatus,
     equipment: eq || null,
   });
 });
+
+// Resolve item in Inventory Review Queue ("Leituras para conferir")
+app.put(
+  '/api/inventories/:id/review/:scanId',
+  authenticateMiddleware,
+  requirePermission('run_inventory'),
+  (req: AuthenticatedRequest, res) => {
+    const id = Number(req.params.id);
+    const scanId = Number(req.params.scanId);
+    const { action, targetRg, notes } = req.body as {
+      action: 'VINCULAR_RG' | 'CONFIRMAR_NAO_CADASTRADO' | 'DESCARTAR';
+      targetRg?: string;
+      notes?: string;
+    };
+    const db = getDb();
+    const scan = db
+      .prepare('SELECT * FROM inventory_scans WHERE id = ? AND inventory_id = ?')
+      .get(scanId, id) as Record<string, unknown> | undefined;
+    if (!scan) {
+      res.status(404).json({ error: 'Leitura em revisão não encontrada.' });
+      return;
+    }
+
+    const now = new Date().toISOString();
+    if (action === 'DESCARTAR') {
+      db.prepare("UPDATE inventory_scans SET review_status = 'DESCARTADO', resolved_action = 'DESCARTADO', notes = ? WHERE id = ?").run(
+        String(notes || scan.notes || ''),
+        scanId
+      );
+    } else if (action === 'CONFIRMAR_NAO_CADASTRADO') {
+      db.prepare(
+        "UPDATE inventory_scans SET review_status = 'NAO_CADASTRADO_CONFIRMADO', scan_status = 'NAO_CADASTRADO', notes = ? WHERE id = ?"
+      ).run(String(notes || scan.notes || ''), scanId);
+    } else if (action === 'VINCULAR_RG') {
+      const cleanTarget = String(targetRg || '').trim();
+      const eq = db.prepare('SELECT * FROM equipments WHERE is_active = 1 AND rg = ?').get(cleanTarget) as
+        | Record<string, unknown>
+        | undefined;
+      if (!eq) {
+        res.status(404).json({ error: `RG ${cleanTarget} não encontrado no estoque.` });
+        return;
+      }
+      const dup = db
+        .prepare("SELECT id FROM inventory_scans WHERE inventory_id = ? AND rg = ? AND id != ? AND review_status NOT IN ('DESCARTADO')")
+        .get(id, String(eq.rg), scanId);
+      if (dup) {
+        res.status(409).json({ error: `O RG ${eq.rg} já foi contado neste inventário.` });
+        return;
+      }
+      db.prepare(
+        "UPDATE inventory_scans SET rg = ?, scan_status = 'ENCONTRADO', found_cdd = ?, review_status = 'CONFIRMADO', notes = ? WHERE id = ?"
+      ).run(String(eq.rg), String(eq.cdd || ''), String(notes || scan.notes || ''), scanId);
+    }
+
+    broadcastSync('inventories', 'review', id, req.user!.full_name);
+    res.json({ ok: true });
+  }
+);
 
 app.post('/api/inventories/:id/apply-conference', authenticateMiddleware, requirePermission('approve_inventory'), (req: AuthenticatedRequest, res) => {
   const id = Number(req.params.id);
@@ -1551,7 +1933,9 @@ app.post('/api/inventories/:id/apply-conference', authenticateMiddleware, requir
   const tx = db.transaction(() => {
     if (registerUnregistered) {
       const unreg = db
-        .prepare("SELECT * FROM inventory_scans WHERE inventory_id = ? AND scan_status = 'NAO_CADASTRADO' AND resolved_action = 'PENDENTE'")
+        .prepare(
+          "SELECT * FROM inventory_scans WHERE inventory_id = ? AND scan_status = 'NAO_CADASTRADO' AND review_status = 'NAO_CADASTRADO_CONFIRMADO' AND resolved_action = 'PENDENTE'"
+        )
         .all(id) as Array<Record<string, unknown>>;
       for (const s of unreg) {
         const rg = String(s.rg);
@@ -1574,7 +1958,11 @@ app.post('/api/inventories/:id/apply-conference', authenticateMiddleware, requir
           : db.prepare('SELECT rg FROM equipments WHERE is_active = 1 AND cdd = ?').all(cddFilter)
       ) as Array<{ rg: string }>;
       const scannedSet = new Set(
-        (db.prepare('SELECT rg FROM inventory_scans WHERE inventory_id = ?').all(id) as Array<{ rg: string }>).map((r) => r.rg)
+        (
+          db
+            .prepare("SELECT rg FROM inventory_scans WHERE inventory_id = ? AND review_status NOT IN ('PARA_CONFERIR', 'DESCARTADO')")
+            .all(id) as Array<{ rg: string }>
+        ).map((r) => r.rg)
       );
       for (const eq of expected) {
         if (!scannedSet.has(eq.rg)) {
@@ -1595,18 +1983,25 @@ app.post('/api/inventories/:id/apply-conference', authenticateMiddleware, requir
   res.json({ ok: true });
 });
 
-// Scanner quick lookup by RG / Etiqueta (works standalone or linked to inventory)
-app.get('/api/scanner/lookup', authenticateMiddleware, requirePermission('view_stock'), (req, res) => {
-  const code = String(req.query.code || '').trim();
+// Scanner quick lookup by RG / Etiqueta / QR payload
+app.get('/api/scanner/lookup', authenticateMiddleware, requireAnyPermission(['view_stock', 'view_oficina']), (req, res) => {
+  const raw = String(req.query.code || '').trim();
+  const code = parseScannedCodeInput(raw);
   if (!code) {
     res.status(400).json({ error: 'Informe um código RG ou etiqueta.' });
     return;
   }
   const db = getDb();
-  const eq = db
-    .prepare('SELECT * FROM equipments WHERE is_active = 1 AND (rg = ? OR etiqueta = ?)')
-    .get(code, code);
-  res.json({ found: Boolean(eq), equipment: eq || null });
+  const normCode = code.replace(/[^a-zA-Z0-9]/g, '').toUpperCase();
+  const eq =
+    db.prepare('SELECT * FROM equipments WHERE is_active = 1 AND (rg = ? OR etiqueta = ?)').get(code, code) ||
+    (normCode.length >= 4
+      ? db
+          .prepare("SELECT * FROM equipments WHERE is_active = 1 AND (REPLACE(UPPER(rg), '-', '') = ? OR REPLACE(UPPER(etiqueta), '-', '') = ?)")
+          .get(normCode, normCode)
+      : undefined);
+  const closestMatches = eq ? [] : findClosestEquipmentsByRg(db, code);
+  res.json({ found: Boolean(eq), parsedCode: code, equipment: eq || null, closestMatches });
 });
 
 // Exit History (Histórico de Saídas)
@@ -2006,31 +2401,65 @@ app.put('/api/users/:id', authenticateMiddleware, requirePermission('manage_user
   res.json({ ok: true });
 });
 
-// Network info & QR Code for Wi-Fi mobile access + Configurable paths & ports
-app.get('/api/system/network-info', authenticateMiddleware, async (req: AuthenticatedRequest, res) => {
-  const interfaces = os.networkInterfaces();
-  const configuredPort = getConfiguredServerPort();
-  const lanIps: Array<{ interface: string; ip: string; url: string; configuredUrl: string }> = [];
-
-  for (const [name, addrs] of Object.entries(interfaces)) {
-    if (!addrs) continue;
-    for (const addr of addrs) {
-      if (addr.family === 'IPv4' && !addr.internal) {
-        lanIps.push({
-          interface: name,
-          ip: addr.address,
-          url: `http://${addr.address}:${PORT}`,
-          configuredUrl: `http://${addr.address}:${configuredPort}`,
-        });
-      }
+function getHttpsConfig(): { enabled: boolean; port: number } {
+  const db = getDb();
+  const row = db.prepare("SELECT value_json FROM app_settings WHERE key = 'https_config'").get() as
+    | { value_json: string }
+    | undefined;
+  if (row) {
+    try {
+      const parsed = JSON.parse(row.value_json);
+      const port = Number(parsed?.port);
+      return {
+        enabled: parsed?.enabled !== false,
+        port: Number.isInteger(port) && port >= 1024 && port <= 65535 ? port : 3443,
+      };
+    } catch {
+      // default
     }
   }
+  return { enabled: true, port: 3443 };
+}
+
+function getCurrentSystemVersion(): string {
+  const db = getDb();
+  const row = db.prepare("SELECT value_json FROM app_settings WHERE key = 'current_version'").get() as
+    | { value_json: string }
+    | undefined;
+  if (row) {
+    try {
+      const val = JSON.parse(row.value_json);
+      if (typeof val === 'string' && val.trim()) return val.trim();
+    } catch {
+      // fallback
+    }
+  }
+  return APP_VERSION;
+}
+
+// Network info & QR Code for Wi-Fi mobile access (HTTP + Local HTTPS) + Configurable paths & ports
+app.get('/api/system/network-info', authenticateMiddleware, async (req: AuthenticatedRequest, res) => {
+  const configuredPort = getConfiguredServerPort();
+  const httpsCfg = getHttpsConfig();
+  const certStatus = ensureLocalHttpsCertificate(false);
+  const rawIps = getLanIpv4Addresses();
+
+  const lanIps = rawIps.map(({ interface: iface, ip }) => ({
+    interface: iface,
+    ip,
+    url: `http://${ip}:${PORT}`,
+    configuredUrl: `http://${ip}:${configuredPort}`,
+    httpsUrl: `https://${ip}:${httpsCfg.port}`,
+  }));
 
   const hostHeader = req.get('host');
   const protocol = req.protocol || 'http';
   const primaryUrl = lanIps[0]?.url || (hostHeader ? `${protocol}://${hostHeader}` : `http://localhost:${PORT}`);
   const configuredPrimaryUrl = lanIps[0]?.configuredUrl || `http://localhost:${configuredPort}`;
+  const httpsPrimaryUrl = lanIps[0]?.httpsUrl || `https://localhost:${httpsCfg.port}`;
+
   const qrDataUrl = await QRCode.toDataURL(primaryUrl, { width: 220, margin: 1 });
+  const httpsQrDataUrl = await QRCode.toDataURL(httpsPrimaryUrl, { width: 220, margin: 1 });
 
   res.json({
     port: PORT,
@@ -2039,9 +2468,69 @@ app.get('/api/system/network-info', authenticateMiddleware, async (req: Authenti
     primaryUrl,
     configuredPrimaryUrl,
     qrDataUrl,
+    httpsEnabled: httpsCfg.enabled,
+    httpsPort: httpsCfg.port,
+    httpsActive: Boolean(httpsServer?.listening),
+    httpsPrimaryUrl,
+    httpsQrDataUrl,
+    certificate: {
+      exists: certStatus.exists,
+      fingerprint: certStatus.fingerprint,
+      expiresAt: certStatus.expiresAt,
+      sans: certStatus.sans,
+    },
+    currentVersion: getCurrentSystemVersion(),
     lanIps,
     paths: req.user?.role === 'ADMINISTRADOR' ? getTecPaths() : undefined,
   });
+});
+
+app.get('/api/system/certificate', (_req, res) => {
+  const status = ensureLocalHttpsCertificate(false);
+  if (!fs.existsSync(status.certPath)) {
+    res.status(404).json({ error: 'Certificado HTTPS local ainda não foi gerado.' });
+    return;
+  }
+  res.setHeader('Content-Type', 'application/x-x509-ca-cert');
+  res.setHeader('Content-Disposition', 'attachment; filename="tec_local_certificado.crt"');
+  res.sendFile(status.certPath);
+});
+
+app.post('/api/system/certificate/regenerate', authenticateMiddleware, requireAdmin, (req: AuthenticatedRequest, res) => {
+  const status = ensureLocalHttpsCertificate(true);
+  recordAuditLog(getDb(), {
+    module: 'SISTEMA',
+    action: 'CERTIFICADO_HTTPS',
+    summary: 'Certificado HTTPS local regenerado com IPs atualizados da rede',
+    details: status.sans,
+    userId: req.user!.id,
+    userName: req.user!.full_name,
+  });
+  res.json({ ok: true, certificate: status });
+});
+
+app.put('/api/system/https-config', authenticateMiddleware, requireAdmin, (req: AuthenticatedRequest, res) => {
+  const enabled = req.body?.enabled !== false;
+  const portNum = Number(req.body?.port ?? 3443);
+  if (!Number.isInteger(portNum) || portNum < 1024 || portNum > 65535 || portNum === PORT) {
+    res.status(400).json({ error: `Informe uma porta HTTPS válida entre 1024 e 65535 (diferente da porta HTTP ${PORT}).` });
+    return;
+  }
+  const db = getDb();
+  const now = new Date().toISOString();
+  db.prepare(`
+    INSERT INTO app_settings (key, value_json, updated_at)
+    VALUES ('https_config', ?, ?)
+    ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at
+  `).run(JSON.stringify({ enabled, port: portNum }), now);
+  recordAuditLog(db, {
+    module: 'SISTEMA',
+    action: 'CONFIG_HTTPS',
+    summary: `Configuração HTTPS local atualizada (${enabled ? `Ativo na porta ${portNum}` : 'Desativado'})`,
+    userId: req.user!.id,
+    userName: req.user!.full_name,
+  });
+  res.json({ ok: true, enabled, port: portNum, requiresRestart: true });
 });
 
 app.put('/api/system/port', authenticateMiddleware, requirePermission('manage_settings'), async (req, res) => {
@@ -2073,6 +2562,257 @@ app.put('/api/system/paths', authenticateMiddleware, requireAdmin, (req, res) =>
   res.json({ ok: true, paths: getTecPaths(resolved) });
 });
 
+// Self-Update System (Admin only)
+app.get('/api/system/updates', authenticateMiddleware, requireAdmin, (_req, res) => {
+  const db = getDb();
+  const history = db.prepare('SELECT * FROM system_updates ORDER BY id DESC LIMIT 50').all();
+  res.json({
+    currentVersion: getCurrentSystemVersion(),
+    dataDirectory: getTecPaths().root,
+    updates: history,
+  });
+});
+
+app.post(
+  '/api/system/update',
+  authenticateMiddleware,
+  requireAdmin,
+  requirePermission('system_update'),
+  uploadMemory.single('file'),
+  async (req: AuthenticatedRequest, res) => {
+    const file = req.file;
+    if (!file) {
+      res.status(400).json({ error: 'Selecione o arquivo .zip ou .exe baixado do GitHub.' });
+      return;
+    }
+
+    const db = getDb();
+    const paths = ensureTecDirectories();
+    const ext = path.extname(file.originalname).toLowerCase();
+    if (ext !== '.zip' && ext !== '.exe') {
+      res.status(400).json({ error: 'Formato inválido. Envie o pacote .zip do artefato ou o arquivo .exe.' });
+      return;
+    }
+    if (file.buffer.length < 1024) {
+      res.status(400).json({ error: 'Arquivo corrompido ou vazio.' });
+      return;
+    }
+
+    // 1. Validate magic header
+    let packageVersion = `${getCurrentSystemVersion()}+upd`;
+    let detectedEntries: string[] = [];
+    if (ext === '.zip') {
+      if (file.buffer[0] !== 0x50 || file.buffer[1] !== 0x4b) {
+        res.status(400).json({ error: 'O arquivo .zip enviado não possui assinatura ZIP válida.' });
+        return;
+      }
+      try {
+        const zip = new AdmZip(file.buffer);
+        detectedEntries = zip.getEntries().map((e) => e.entryName);
+        if (detectedEntries.length === 0) {
+          throw new Error('Pacote ZIP vazio.');
+        }
+        const manifestEntry = zip.getEntry('manifest.json') || zip.getEntry('package.json');
+        if (manifestEntry) {
+          try {
+            const parsed = JSON.parse(manifestEntry.getData().toString('utf8'));
+            if (parsed?.version) packageVersion = String(parsed.version);
+          } catch {
+            // keep default label
+          }
+        }
+        const hasValidAppPayload = detectedEntries.some(
+          (n) =>
+            n.endsWith('.exe') ||
+            n.includes('dist/') ||
+            n.includes('server.ts') ||
+            n.includes('python_server/') ||
+            n.includes('src/')
+        );
+        if (!hasValidAppPayload) {
+          throw new Error('O pacote ZIP não contém arquivos válidos do sistema ESTOQUE TEC.');
+        }
+      } catch (err) {
+        res.status(400).json({ error: err instanceof Error ? err.message : 'Pacote ZIP inválido.' });
+        return;
+      }
+    } else {
+      // PE .exe check ('MZ')
+      if (file.buffer[0] !== 0x4d || file.buffer[1] !== 0x5a) {
+        res.status(400).json({ error: 'O arquivo .exe enviado não é um executável Windows válido.' });
+        return;
+      }
+    }
+
+    // 2. Always create automatic full backup before staging/applying update
+    let backupResult: { filename: string; sizeBytes: number; createdAt: string };
+    try {
+      backupResult = await createFullBackup(
+        db,
+        'AUTOMATICO',
+        req.user!.full_name,
+        `Backup automático pré-atualização (${file.originalname})`
+      );
+    } catch (err) {
+      res.status(500).json({
+        error: `Falha ao criar backup de segurança antes da atualização. Nenhuma alteração foi feita: ${
+          err instanceof Error ? err.message : String(err)
+        }`,
+      });
+      return;
+    }
+
+    const now = new Date().toISOString();
+    const stamp = now.replace(/[:.]/g, '-').slice(0, 19);
+    const stageDir = path.join(paths.updates, `stage_${stamp}`);
+    const previousVersion = getCurrentSystemVersion();
+
+    try {
+      fs.mkdirSync(stageDir, { recursive: true });
+      const pkgTarget = path.join(stageDir, path.basename(file.originalname));
+      fs.writeFileSync(pkgTarget, file.buffer);
+
+      // Extract program payload ONLY to stageDir/app (never touching paths.root TEC data!)
+      const stagedAppDir = path.join(stageDir, 'program_files');
+      fs.mkdirSync(stagedAppDir, { recursive: true });
+      if (ext === '.zip') {
+        const zip = new AdmZip(file.buffer);
+        for (const entry of zip.getEntries()) {
+          if (entry.isDirectory) continue;
+          const cleanName = entry.entryName.replace(/\\/g, '/').replace(/^\/+/, '');
+          if (cleanName.startsWith('TEC/') || cleanName.includes('tec_estoque.db')) {
+            continue; // Absolute Zero Data Loss guard: never extract DB or TEC data from update zip
+          }
+          const dest = resolveSafeSubpath(stagedAppDir, cleanName);
+          fs.mkdirSync(path.dirname(dest), { recursive: true });
+          fs.writeFileSync(dest, entry.getData());
+        }
+      } else {
+        fs.copyFileSync(pkgTarget, path.join(stagedAppDir, 'ControleEstoqueTEC.exe'));
+      }
+
+      // Generate Windows atomic swap + rollback script for installed Windows executable environments
+      const appDir = process.cwd();
+      const swapBat = path.join(stageDir, 'aplicar_atualizacao_e_reiniciar.bat');
+      const rollbackHint = path.join(paths.backups, backupResult.filename);
+      const scriptContent = `@echo off
+title ESTOQUE TEC - Aplicando Atualizacao Segura
+timeout /t 2 /nobreak >nul
+taskkill /F /IM ControleEstoqueTEC.exe >nul 2>&1
+timeout /t 1 /nobreak >nul
+xcopy /E /I /Y "${stagedAppDir}\\*" "${appDir}\\" >nul 2>&1
+if errorlevel 1 (
+  echo Falha ao copiar novos arquivos. Dados preservados em "${paths.root}". Backup: "${rollbackHint}".
+  exit /b 1
+)
+start "" "${appDir}\\iniciar_servidor.bat"
+`;
+      fs.writeFileSync(swapBat, scriptContent, 'utf8');
+
+      // Also update version marker in settings and log update history
+      db.prepare(`
+        INSERT INTO app_settings (key, value_json, updated_at)
+        VALUES ('current_version', ?, ?)
+        ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at
+      `).run(JSON.stringify(packageVersion), now);
+
+      const ins = db
+        .prepare(`
+          INSERT INTO system_updates (version, package_name, package_type, status, backup_filename, notes, applied_by, applied_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        `)
+        .run(
+          packageVersion,
+          file.originalname,
+          ext.replace('.', '').toUpperCase(),
+          'APLICADA_AGUARDANDO_REINICIO',
+          backupResult.filename,
+          `Pacote validado e preparado em ${stageDir}. Pasta de dados preservada em ${paths.root}.`,
+          req.user!.full_name,
+          now
+        );
+
+      recordAuditLog(db, {
+        module: 'SISTEMA',
+        action: 'ATUALIZACAO_SISTEMA',
+        entityId: Number(ins.lastInsertRowid),
+        summary: `Atualização "${file.originalname}" validada e preparada (backup: ${backupResult.filename})`,
+        userId: req.user!.id,
+        userName: req.user!.full_name,
+      });
+
+      writeSystemLog('INFO', 'Atualização preparada com backup automático', {
+        package: file.originalname,
+        backup: backupResult.filename,
+        stageDir,
+      });
+
+      broadcastSync('system', 'update', packageVersion, req.user!.full_name);
+      res.status(201).json({
+        ok: true,
+        updateId: Number(ins.lastInsertRowid),
+        previousVersion,
+        version: packageVersion,
+        backupFilename: backupResult.filename,
+        dataDirectoryPreserved: paths.root,
+        stageDir,
+        swapScript: swapBat,
+        message:
+          'Pacote validado, backup completo criado e arquivos do programa preparados com segurança sem tocar na pasta de dados.',
+      });
+    } catch (err) {
+      // Automatic rollback in case staging failed
+      try {
+        const backupPath = path.join(paths.backups, backupResult.filename);
+        if (fs.existsSync(backupPath)) {
+          await restoreFromBackupBuffer(fs.readFileSync(backupPath), 'Rollback Automático de Atualização');
+        }
+      } catch {
+        // ignore nested rollback error
+      }
+      getDb().prepare(`
+        INSERT INTO system_updates (version, package_name, package_type, status, backup_filename, notes, applied_by, applied_at)
+        VALUES (?, ?, ?, 'FALHOU_REVERTIDA', ?, ?, ?, ?)
+      `).run(
+        previousVersion,
+        file.originalname,
+        ext.replace('.', '').toUpperCase(),
+        backupResult.filename,
+        err instanceof Error ? err.message : String(err),
+        req.user!.full_name,
+        now
+      );
+      res.status(500).json({
+        error: `Falha ao aplicar atualização. O sistema reverteu automaticamente para a versão anterior e preservou o backup ${backupResult.filename}: ${
+          err instanceof Error ? err.message : String(err)
+        }`,
+      });
+    }
+  }
+);
+
+app.post('/api/system/updates/:id/rollback', authenticateMiddleware, requireAdmin, async (req: AuthenticatedRequest, res) => {
+  const id = Number(req.params.id);
+  const db = getDb();
+  const row = db.prepare('SELECT * FROM system_updates WHERE id = ?').get(id) as
+    | { id: number; backup_filename: string; package_name: string }
+    | undefined;
+  if (!row || !row.backup_filename) {
+    res.status(404).json({ error: 'Registro de atualização ou backup vinculado não encontrado.' });
+    return;
+  }
+  const paths = ensureTecDirectories();
+  const backupPath = resolveSafeSubpath(paths.backups, path.basename(row.backup_filename));
+  if (!fs.existsSync(backupPath)) {
+    res.status(404).json({ error: `Arquivo de backup ${row.backup_filename} não encontrado no disco.` });
+    return;
+  }
+  await restoreFromBackupBuffer(fs.readFileSync(backupPath), req.user!.full_name);
+  getDb().prepare("UPDATE system_updates SET status = 'REVERTIDA_MANUAL' WHERE id = ?").run(id);
+  broadcastSync('backups', 'restore', row.backup_filename, req.user!.full_name);
+  res.json({ ok: true, restoredBackup: row.backup_filename });
+});
+
 // Download complete Windows Python FastAPI + GitHub EXE kit (ADM only)
 app.get('/api/system/download-windows-kit', authenticateMiddleware, requireAdmin, (_req, res) => {
   const zip = new AdmZip();
@@ -2094,6 +2834,235 @@ app.get('/api/system/download-windows-kit', authenticateMiddleware, requireAdmin
   res.setHeader('Content-Type', 'application/zip');
   res.setHeader('Content-Disposition', 'attachment; filename="ESTOQUE_TEC_MOVIMENTACAO_GitHub_EXE.zip"');
   res.send(buf);
+});
+
+// Global Audit Log (Estoque + Oficina + Inventario + Sistema)
+app.get('/api/audit-logs', authenticateMiddleware, requireAnyPermission(['view_stock', 'view_oficina']), (req, res) => {
+  const db = getDb();
+  const q = String(req.query.q || '').trim().toLowerCase();
+  const moduleFilter = String(req.query.module || '').trim().toUpperCase();
+  const userFilter = String(req.query.user || '').trim().toLowerCase();
+  const rgFilter = String(req.query.rg || '').trim().toLowerCase();
+  const fromDate = String(req.query.from || '').trim();
+  const toDate = String(req.query.to || '').trim();
+  const limit = Math.min(500, Math.max(20, Number(req.query.limit || 200)));
+
+  const auditRows = db
+    .prepare('SELECT id, module, action, entity_rg as rg, entity_id, summary, details_json, user_name, created_at FROM audit_logs ORDER BY id DESC LIMIT 400')
+    .all() as Array<Record<string, unknown>>;
+
+  const movementRows = db
+    .prepare("SELECT id, 'ESTOQUE' as module, action_type as action, equipment_rg as rg, '' as entity_id, summary, details_json, user_name, created_at FROM movement_logs ORDER BY id DESC LIMIT 300")
+    .all() as Array<Record<string, unknown>>;
+
+  const combined = [...auditRows, ...movementRows].sort((a, b) =>
+    String(b.created_at || '').localeCompare(String(a.created_at || ''))
+  );
+
+  const filtered = combined.filter((row) => {
+    if (moduleFilter && moduleFilter !== 'TODOS' && String(row.module || '').toUpperCase() !== moduleFilter) return false;
+    if (userFilter && !String(row.user_name || '').toLowerCase().includes(userFilter)) return false;
+    if (rgFilter && !String(row.rg || '').toLowerCase().includes(rgFilter)) return false;
+    if (fromDate && String(row.created_at || '').slice(0, 10) < fromDate) return false;
+    if (toDate && String(row.created_at || '').slice(0, 10) > toDate) return false;
+    if (q) {
+      const hay = `${row.module} ${row.action} ${row.rg} ${row.summary} ${row.user_name}`.toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    return true;
+  });
+
+  res.json({ logs: filtered.slice(0, limit), total: filtered.length });
+});
+
+// Operational Alerts (overdue OS, low stock parts, prolonged maintenance equipments)
+app.get('/api/alerts', authenticateMiddleware, requireAnyPermission(['view_stock', 'view_oficina']), (_req, res) => {
+  const db = getDb();
+  let maintenanceAlertDays = 7;
+  let lowPartThreshold = 2;
+  const cfgRow = db.prepare("SELECT value_json FROM app_settings WHERE key = 'alerts_config'").get() as
+    | { value_json: string }
+    | undefined;
+  if (cfgRow) {
+    try {
+      const parsed = JSON.parse(cfgRow.value_json);
+      if (Number(parsed?.maintenanceAlertDays) > 0) maintenanceAlertDays = Number(parsed.maintenanceAlertDays);
+      if (Number(parsed?.lowPartThreshold) >= 0) lowPartThreshold = Number(parsed.lowPartThreshold);
+    } catch {
+      // default
+    }
+  }
+
+  const nowMs = Date.now();
+  const todayIso = new Date().toISOString().slice(0, 10);
+
+  // 1. Overdue OS in Oficina
+  const overdueOs: Array<{ id: string; osOrcamento: string; rg: string; marca: string; modelo: string; situacao: string; reason: string }> = [];
+  let lowParts: Array<{ name: string; quantity?: number; reason: string }> = [];
+  const ordersRow = db.prepare("SELECT value_json FROM oficina_state WHERE key = 'orders'").get() as
+    | { value_json: string }
+    | undefined;
+  if (ordersRow) {
+    try {
+      const orders = JSON.parse(ordersRow.value_json);
+      if (Array.isArray(orders)) {
+        for (const raw of orders) {
+          const o = raw as Record<string, unknown>;
+          const concl = String(o.statusOS || '').toUpperCase().includes('CONCLU') || Boolean(o.dataConclusao);
+          if (concl) continue;
+          const prev = String(o.previsaoEntrega || o.dataPrevisao || '').trim();
+          const dataAv = String(o.dataAvaliacao || '').trim();
+          let isOverdue = false;
+          let reason = '';
+          if (prev && /^\d{4}-\d{2}-\d{2}$/.test(prev) && prev < todayIso) {
+            isOverdue = true;
+            reason = `Previsão vencida (${prev})`;
+          } else if (dataAv && /^\d{4}-\d{2}-\d{2}$/.test(dataAv)) {
+            const ageDays = Math.floor((nowMs - new Date(dataAv).getTime()) / (86400 * 1000));
+            if (ageDays > maintenanceAlertDays) {
+              isOverdue = true;
+              reason = `Aberta há ${ageDays} dias`;
+            }
+          }
+          if (isOverdue) {
+            overdueOs.push({
+              id: String(o.id || ''),
+              osOrcamento: String(o.osOrcamento || ''),
+              rg: String(o.rg || ''),
+              marca: String(o.marca || ''),
+              modelo: String(o.modelo || ''),
+              situacao: String(o.situacao || ''),
+              reason,
+            });
+          }
+        }
+      }
+    } catch {
+      // ignore invalid json
+    }
+  }
+
+  // Check Oficina config/parts inventory for low stock parts if quantities stored in config or parts catalog
+  const partsCatalogRows = db
+    .prepare("SELECT name, metadata_json FROM catalogs WHERE catalog_type IN ('PECA', 'PECA_ESTOQUE') AND is_active = 1")
+    .all() as Array<{ name: string; metadata_json: string }>;
+  for (const p of partsCatalogRows) {
+    try {
+      const meta = JSON.parse(p.metadata_json || '{}');
+      const qty = Number(meta.quantidade ?? meta.qty);
+      const minQty = Number(meta.minimo ?? lowPartThreshold);
+      if (!Number.isNaN(qty) && qty <= minQty) {
+        lowParts.push({ name: p.name, quantity: qty, reason: `Saldo ${qty} (mín. ${minQty})` });
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  // 2. Equipments in Maintenance > X days
+  const maintRows = db
+    .prepare(`
+      SELECT rg, cdd, logomarca, modelo, status, condicao, updated_at, data_estoque
+      FROM equipments
+      WHERE is_active = 1 AND (NORM_PT(condicao) LIKE '%manutencao%' OR NORM_PT(status) LIKE '%manutencao%')
+    `)
+    .all() as Array<Record<string, unknown>>;
+
+  const prolongedMaintenance: Array<{ rg: string; cdd: string; logomarca: string; modelo: string; days: number }> = [];
+  for (const eq of maintRows) {
+    const refDate = String(eq.updated_at || '');
+    const t = refDate ? new Date(refDate).getTime() : 0;
+    const days = t ? Math.floor((nowMs - t) / (86400 * 1000)) : 0;
+    if (days >= maintenanceAlertDays) {
+      prolongedMaintenance.push({
+        rg: String(eq.rg),
+        cdd: String(eq.cdd || ''),
+        logomarca: String(eq.logomarca || ''),
+        modelo: String(eq.modelo || ''),
+        days,
+      });
+    }
+  }
+
+  // 3. Pending inventory review & unresolved Log Smart imports
+  const pendingReviewScans = (
+    db.prepare("SELECT COUNT(*) as c FROM inventory_scans WHERE review_status = 'PARA_CONFERIR'").get() as { c: number }
+  ).c;
+  const pendingImportDiffs = (
+    db.prepare("SELECT COUNT(*) as c FROM import_diffs WHERE resolution = 'PENDENTE'").get() as { c: number }
+  ).c;
+
+  res.json({
+    config: { maintenanceAlertDays, lowPartThreshold },
+    overdueOs,
+    lowParts,
+    prolongedMaintenance,
+    pendingReviewScans,
+    pendingImportDiffs,
+    totalAlerts: overdueOs.length + lowParts.length + prolongedMaintenance.length + (pendingReviewScans > 0 ? 1 : 0),
+  });
+});
+
+// Global unified search across Active Stock, Exits, and Oficina OS
+app.get('/api/global-search', authenticateMiddleware, requireAnyPermission(['view_stock', 'view_oficina']), (req, res) => {
+  const q = String(req.query.q || '').trim();
+  if (!q) {
+    res.json({ equipments: [], exits: [], oficinaOrders: [] });
+    return;
+  }
+  const db = getDb();
+  const normQ = q
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase();
+  const like = `%${normQ}%`;
+
+  const equipments = db
+    .prepare(`
+      SELECT rg, cdd, logomarca, modelo, etiqueta, status, condicao, patrimonio
+      FROM equipments
+      WHERE is_active = 1
+        AND (NORM_PT(rg) LIKE ? OR NORM_PT(etiqueta) LIKE ? OR NORM_PT(modelo) LIKE ? OR NORM_PT(logomarca) LIKE ? OR NORM_PT(patrimonio) LIKE ? OR NORM_PT(os) LIKE ?)
+      ORDER BY rg ASC
+      LIMIT 20
+    `)
+    .all(like, like, like, like, like, like);
+
+  const exits = db
+    .prepare(`
+      SELECT id, equipment_rg as rg, cdd, logomarca, modelo, exit_date, responsible, reason
+      FROM exit_history
+      WHERE NORM_PT(equipment_rg) LIKE ? OR NORM_PT(modelo) LIKE ? OR NORM_PT(responsible) LIKE ?
+      ORDER BY exit_date DESC
+      LIMIT 10
+    `)
+    .all(like, like, like);
+
+  let oficinaOrders: Array<Record<string, unknown>> = [];
+  const ordersRow = db.prepare("SELECT value_json FROM oficina_state WHERE key = 'orders'").get() as
+    | { value_json: string }
+    | undefined;
+  if (ordersRow) {
+    try {
+      const parsed = JSON.parse(ordersRow.value_json);
+      if (Array.isArray(parsed)) {
+        oficinaOrders = parsed
+          .filter((raw) => {
+            const o = raw as Record<string, unknown>;
+            const hay = `${o.osOrcamento || ''} ${o.osReprocesso || ''} ${o.rg || ''} ${o.marca || ''} ${o.modelo || ''} ${o.cdd || ''} ${o.situacao || ''} ${o.resumoPecas || ''}`
+              .normalize('NFD')
+              .replace(/[\u0300-\u036f]/g, '')
+              .toLowerCase();
+            return hay.includes(normQ);
+          })
+          .slice(0, 20);
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  res.json({ equipments, exits, oficinaOrders });
 });
 
 // Backup & Restore routes
@@ -2193,7 +3162,6 @@ function getOficinaStateRows(db: ReturnType<typeof getDb>) {
   let parts = safeParse<string[]>(map.parts, []);
   let config = safeParse<Record<string, unknown> | null>(map.config, null);
 
-  // Auto-detect legacy data/oficina-db.json if server oficina_state is not yet initialized
   if (!initialized) {
     const legacyCandidates = [
       path.join(getTecPaths().root, 'oficina-db.json'),
@@ -2231,7 +3199,7 @@ function getOficinaStateRows(db: ReturnType<typeof getDb>) {
   return { initialized, updatedAt, orders, parts, config };
 }
 
-app.get('/api/oficina/state', authenticateMiddleware, requirePermission('view_stock'), (_req, res) => {
+app.get('/api/oficina/state', authenticateMiddleware, requireAnyPermission(['view_oficina', 'view_stock']), (_req, res) => {
   const db = getDb();
   const state = getOficinaStateRows(db);
   const stockMaintenanceEquipments = db
@@ -2250,20 +3218,25 @@ app.get('/api/oficina/state', authenticateMiddleware, requirePermission('view_st
     modelos: (db.prepare("SELECT DISTINCT TRIM(modelo) as v FROM equipments WHERE is_active = 1 AND TRIM(modelo) != ''").all() as Array<{ v: string }>).map((r) => r.v),
   };
 
+  const serverAttachmentList = db
+    .prepare('SELECT order_id, slot, file_name, mime_type, size_bytes, uploaded_at, rg, uploaded_by FROM oficina_attachments ORDER BY uploaded_at DESC')
+    .all();
+
   res.json({
     ...state,
     stockMaintenanceEquipments,
     stockCatalogHints,
+    serverAttachmentList,
   });
 });
 
 app.put(
   '/api/oficina/state',
   authenticateMiddleware,
-  requireAnyPermission(['edit_stock', 'batch_edit', 'manage_scrap', 'run_inventory']),
+  requireAnyPermission(['create_os', 'edit_os', 'conclude_os', 'reopen_os', 'delete_os', 'manage_parts', 'edit_stock', 'batch_edit']),
   (req: AuthenticatedRequest, res) => {
     const body = req.body as {
-      orders?: unknown[];
+      orders?: Array<Record<string, unknown>>;
       parts?: string[];
       config?: Record<string, unknown> | null;
     };
@@ -2273,6 +3246,11 @@ app.put(
     }
 
     const db = getDb();
+    const prevState = getOficinaStateRows(db);
+    const prevOrders = Array.isArray(prevState.orders) ? (prevState.orders as Array<Record<string, unknown>>) : [];
+    const prevMap = new Map(prevOrders.map((o) => [String(o.id || ''), o]));
+    const nextMap = new Map(body.orders.map((o) => [String(o.id || ''), o]));
+
     const now = new Date().toISOString();
     const nextUpdatedAt = Date.now();
     const upsert = db.prepare(`
@@ -2285,6 +3263,49 @@ app.put(
       upsert.run('orders', JSON.stringify(body.orders), now);
       upsert.run('parts', JSON.stringify(body.parts), now);
       upsert.run('config', JSON.stringify(body.config ?? null), now);
+
+      for (const [oid, nextO] of nextMap.entries()) {
+        const prevO = prevMap.get(oid);
+        const rg = String(nextO.rg || '').trim();
+        const osLabel = String(nextO.osOrcamento || oid);
+        if (!prevO) {
+          recordAuditLog(db, {
+            module: 'OFICINA',
+            action: 'OS_CRIADA',
+            entityRg: rg,
+            entityId: oid,
+            summary: `OS ${osLabel} criada na Oficina${rg ? ` (RG ${rg})` : ''}`,
+            userId: req.user!.id,
+            userName: req.user!.full_name,
+          });
+        } else if (JSON.stringify(prevO) !== JSON.stringify(nextO)) {
+          const wasConcl = String(prevO.statusOS || '').toUpperCase().includes('CONCLU') || Boolean(prevO.dataConclusao);
+          const isConcl = String(nextO.statusOS || '').toUpperCase().includes('CONCLU') || Boolean(nextO.dataConclusao);
+          const action = !wasConcl && isConcl ? 'OS_CONCLUIDA' : wasConcl && !isConcl ? 'OS_REABERTA' : 'OS_EDITADA';
+          recordAuditLog(db, {
+            module: 'OFICINA',
+            action,
+            entityRg: rg,
+            entityId: oid,
+            summary: `${action === 'OS_CONCLUIDA' ? 'OS concluída' : action === 'OS_REABERTA' ? 'OS reaberta' : 'OS atualizada'}: ${osLabel}${rg ? ` (RG ${rg})` : ''}`,
+            userId: req.user!.id,
+            userName: req.user!.full_name,
+          });
+        }
+      }
+      for (const [oid, prevO] of prevMap.entries()) {
+        if (!nextMap.has(oid)) {
+          recordAuditLog(db, {
+            module: 'OFICINA',
+            action: 'OS_EXCLUIDA',
+            entityRg: String(prevO.rg || ''),
+            entityId: oid,
+            summary: `OS ${String(prevO.osOrcamento || oid)} excluída da Oficina`,
+            userId: req.user!.id,
+            userName: req.user!.full_name,
+          });
+        }
+      }
     });
     tx();
 
@@ -2296,7 +3317,7 @@ app.put(
 app.post(
   '/api/oficina/sync-stock-condition',
   authenticateMiddleware,
-  requireAnyPermission(['edit_stock', 'manage_scrap']),
+  requireAnyPermission(['edit_stock', 'conclude_os', 'manage_scrap']),
   (req: AuthenticatedRequest, res) => {
     const { rg, condicao, status, obs } = req.body as {
       rg?: string;
@@ -2341,12 +3362,42 @@ app.post(
       now
     );
 
+    recordAuditLog(db, {
+      module: 'OFICINA',
+      action: 'SINCRONIZAR_ESTOQUE',
+      entityRg: cleanRg,
+      summary: `Condição atualizada no Estoque para "${condicao.trim()}" via Oficina`,
+      userId: req.user!.id,
+      userName: req.user!.full_name,
+    });
+
     broadcastSync('equipments', 'update', cleanRg, req.user!.full_name);
     res.json({ ok: true, rg: cleanRg, condicao: condicao.trim(), status: nextStatus });
   }
 );
 
-app.get('/api/oficina/attachments/:orderId/:slot', authenticateMiddleware, requirePermission('view_stock'), (req, res) => {
+app.get('/api/oficina/attachments/list', authenticateMiddleware, requireAnyPermission(['view_oficina', 'view_stock']), (req, res) => {
+  const orderId = String(req.query.orderId || '').trim();
+  const rg = String(req.query.rg || '').trim();
+  const db = getDb();
+  let rows: Array<Record<string, unknown>> = [];
+  if (orderId) {
+    rows = db
+      .prepare('SELECT order_id, slot, file_name, mime_type, size_bytes, uploaded_at, rg, uploaded_by FROM oficina_attachments WHERE order_id = ? ORDER BY uploaded_at DESC')
+      .all(orderId) as Array<Record<string, unknown>>;
+  } else if (rg) {
+    rows = db
+      .prepare('SELECT order_id, slot, file_name, mime_type, size_bytes, uploaded_at, rg, uploaded_by FROM oficina_attachments WHERE rg = ? ORDER BY uploaded_at DESC')
+      .all(rg) as Array<Record<string, unknown>>;
+  } else {
+    rows = db
+      .prepare('SELECT order_id, slot, file_name, mime_type, size_bytes, uploaded_at, rg, uploaded_by FROM oficina_attachments ORDER BY uploaded_at DESC LIMIT 500')
+      .all() as Array<Record<string, unknown>>;
+  }
+  res.json({ attachments: rows });
+});
+
+app.get('/api/oficina/attachments/:orderId/:slot/raw', authenticateMiddleware, (req, res) => {
   const orderId = String(req.params.orderId || '').trim();
   const slot = String(req.params.slot || '').trim();
   const db = getDb();
@@ -2354,6 +3405,35 @@ app.get('/api/oficina/attachments/:orderId/:slot', authenticateMiddleware, requi
     .prepare('SELECT order_id, slot, file_name, mime_type, rel_path, uploaded_at FROM oficina_attachments WHERE order_id = ? AND slot = ?')
     .get(orderId, slot) as
     | { order_id: string; slot: string; file_name: string; mime_type: string; rel_path: string; uploaded_at: string }
+    | undefined;
+  if (!row) {
+    res.status(404).json({ error: 'Anexo da oficina não encontrado.' });
+    return;
+  }
+  const paths = ensureTecDirectories();
+  const abs = resolveSafeSubpath(paths.oficina_anexos, row.rel_path);
+  if (!fs.existsSync(abs)) {
+    res.status(404).json({ error: 'Arquivo físico do anexo não encontrado.' });
+    return;
+  }
+  const download = req.query.download === '1';
+  res.setHeader('Content-Type', row.mime_type || 'application/octet-stream');
+  res.setHeader(
+    'Content-Disposition',
+    `${download ? 'attachment' : 'inline'}; filename="${encodeURIComponent(row.file_name)}"`
+  );
+  res.setHeader('Cache-Control', 'private, max-age=300');
+  fs.createReadStream(abs).pipe(res);
+});
+
+app.get('/api/oficina/attachments/:orderId/:slot', authenticateMiddleware, requireAnyPermission(['view_oficina', 'view_stock']), (req, res) => {
+  const orderId = String(req.params.orderId || '').trim();
+  const slot = String(req.params.slot || '').trim();
+  const db = getDb();
+  const row = db
+    .prepare('SELECT order_id, slot, file_name, mime_type, rel_path, uploaded_at, rg, uploaded_by FROM oficina_attachments WHERE order_id = ? AND slot = ?')
+    .get(orderId, slot) as
+    | { order_id: string; slot: string; file_name: string; mime_type: string; rel_path: string; uploaded_at: string; rg?: string; uploaded_by?: string }
     | undefined;
   if (!row) {
     res.status(404).json({ error: 'Anexo da oficina não encontrado.' });
@@ -2374,21 +3454,102 @@ app.get('/api/oficina/attachments/:orderId/:slot', authenticateMiddleware, requi
     fileName: row.file_name,
     mimeType: row.mime_type,
     uploadedAt: row.uploaded_at,
+    rg: row.rg || '',
+    uploadedBy: row.uploaded_by || 'Sistema',
     dataUrl,
   });
 });
 
-app.put(
-  '/api/oficina/attachments/:orderId/:slot',
+function saveOficinaAttachmentToDisk(
+  orderId: string,
+  slot: string,
+  buf: Buffer,
+  fileName: string,
+  mimeType: string,
+  rg: string,
+  actorName: string
+) {
+  if (buf.length > 25 * 1024 * 1024) {
+    throw new Error('Anexo excede o limite máximo de 25 MB.');
+  }
+  const safeFileName = sanitizeOficinaPart(fileName || `${orderId}_${slot}.bin`) || `${Date.now()}.bin`;
+  const storedRel = `${sanitizeOficinaPart(orderId)}_${sanitizeOficinaPart(slot)}_${safeFileName}`;
+  const paths = ensureTecDirectories();
+  const abs = resolveSafeSubpath(paths.oficina_anexos, storedRel);
+  fs.writeFileSync(abs, buf);
+
+  const now = new Date().toISOString();
+  const db = getDb();
+  db.prepare(`
+    INSERT INTO oficina_attachments (order_id, slot, file_name, mime_type, size_bytes, rel_path, uploaded_at, rg, uploaded_by, created_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(order_id, slot) DO UPDATE SET
+      file_name = excluded.file_name,
+      mime_type = excluded.mime_type,
+      size_bytes = excluded.size_bytes,
+      rel_path = excluded.rel_path,
+      uploaded_at = excluded.uploaded_at,
+      rg = excluded.rg,
+      uploaded_by = excluded.uploaded_by
+  `).run(orderId, slot, safeFileName, mimeType || 'application/octet-stream', buf.length, storedRel, now, rg, actorName, now);
+
+  recordAuditLog(db, {
+    module: 'OFICINA',
+    action: 'ANEXO_OFICINA',
+    entityRg: rg,
+    entityId: orderId,
+    summary: `Anexo salvo na Oficina (${slot}): ${safeFileName}`,
+    userName: actorName,
+  });
+
+  broadcastSync('oficina', 'attachment', orderId, actorName);
+  return { ok: true, orderId, slot, fileName: safeFileName, mimeType, size: buf.length, uploadedAt: now, rg, uploadedBy: actorName };
+}
+
+// Multipart upload (ideal for mobile camera photos without base64 JSON inflation)
+app.post(
+  '/api/oficina/attachments/:orderId/:slot/upload',
   authenticateMiddleware,
-  requireAnyPermission(['edit_stock', 'manage_attachments', 'run_inventory']),
+  requireAnyPermission(['edit_os', 'create_os', 'manage_attachments', 'edit_stock']),
+  uploadMemory.single('file'),
   (req: AuthenticatedRequest, res) => {
     const orderId = String(req.params.orderId || '').trim();
     const slot = String(req.params.slot || '').trim();
-    const { fileName, mimeType, dataUrl } = req.body as {
+    const rg = String(req.body?.rg || '').trim();
+    const file = req.file;
+    if (!orderId || !slot || !file) {
+      res.status(400).json({ error: 'Envie o arquivo e informe orderId/slot.' });
+      return;
+    }
+    try {
+      const saved = saveOficinaAttachmentToDisk(
+        orderId,
+        slot,
+        file.buffer,
+        file.originalname,
+        file.mimetype || 'application/octet-stream',
+        rg,
+        req.user!.full_name
+      );
+      res.json(saved);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Erro ao salvar anexo.' });
+    }
+  }
+);
+
+app.put(
+  '/api/oficina/attachments/:orderId/:slot',
+  authenticateMiddleware,
+  requireAnyPermission(['edit_os', 'create_os', 'manage_attachments', 'edit_stock']),
+  (req: AuthenticatedRequest, res) => {
+    const orderId = String(req.params.orderId || '').trim();
+    const slot = String(req.params.slot || '').trim();
+    const { fileName, mimeType, dataUrl, rg } = req.body as {
       fileName?: string;
       mimeType?: string;
       dataUrl?: string;
+      rg?: string;
     };
     if (!orderId || !slot || !dataUrl) {
       res.status(400).json({ error: 'Dados do anexo da oficina incompletos.' });
@@ -2397,39 +3558,27 @@ app.put(
     const commaIdx = dataUrl.indexOf(',');
     const base64Part = commaIdx >= 0 ? dataUrl.slice(commaIdx + 1) : dataUrl;
     const buf = Buffer.from(base64Part, 'base64');
-    if (buf.length > 25 * 1024 * 1024) {
-      res.status(413).json({ error: 'Anexo excede o limite máximo de 25 MB.' });
-      return;
+    try {
+      const saved = saveOficinaAttachmentToDisk(
+        orderId,
+        slot,
+        buf,
+        fileName || `${orderId}_${slot}.bin`,
+        mimeType || 'application/octet-stream',
+        String(rg || '').trim(),
+        req.user!.full_name
+      );
+      res.json(saved);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Erro ao salvar anexo.' });
     }
-
-    const safeFileName = sanitizeOficinaPart(fileName || `${orderId}_${slot}.bin`) || `${Date.now()}.bin`;
-    const storedRel = `${sanitizeOficinaPart(orderId)}_${sanitizeOficinaPart(slot)}_${safeFileName}`;
-    const paths = ensureTecDirectories();
-    const abs = resolveSafeSubpath(paths.oficina_anexos, storedRel);
-    fs.writeFileSync(abs, buf);
-
-    const now = new Date().toISOString();
-    const db = getDb();
-    db.prepare(`
-      INSERT INTO oficina_attachments (order_id, slot, file_name, mime_type, size_bytes, rel_path, uploaded_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?)
-      ON CONFLICT(order_id, slot) DO UPDATE SET
-        file_name = excluded.file_name,
-        mime_type = excluded.mime_type,
-        size_bytes = excluded.size_bytes,
-        rel_path = excluded.rel_path,
-        uploaded_at = excluded.uploaded_at
-    `).run(orderId, slot, safeFileName, mimeType || 'application/octet-stream', buf.length, storedRel, now);
-
-    broadcastSync('oficina', 'attachment', orderId, req.user!.full_name);
-    res.json({ ok: true, fileName: safeFileName, size: buf.length });
   }
 );
 
 app.delete(
   '/api/oficina/attachments/order/:orderId',
   authenticateMiddleware,
-  requireAnyPermission(['edit_stock', 'manage_attachments']),
+  requireAnyPermission(['edit_os', 'delete_os', 'manage_attachments', 'edit_stock']),
   (req: AuthenticatedRequest, res) => {
     const orderId = String(req.params.orderId || '').trim();
     const db = getDb();
@@ -2452,7 +3601,7 @@ app.delete(
 app.delete(
   '/api/oficina/attachments/:orderId/:slot',
   authenticateMiddleware,
-  requireAnyPermission(['edit_stock', 'manage_attachments']),
+  requireAnyPermission(['edit_os', 'delete_os', 'manage_attachments', 'edit_stock']),
   (req: AuthenticatedRequest, res) => {
     const orderId = String(req.params.orderId || '').trim();
     const slot = String(req.params.slot || '').trim();
@@ -2507,6 +3656,8 @@ async function bootstrapServer() {
 
   const shutdown = () => {
     wss.close();
+    wssHttps?.close();
+    httpsServer?.close();
     server.close(() => {
       process.exit(0);
     });
@@ -2518,6 +3669,35 @@ async function bootstrapServer() {
     writeSystemLog('INFO', `Servidor ESTOQUE TEC. MOVIMENTAÇÃO iniciado na porta ${PORT}`);
     console.log(`[TEC] ESTOQUE TEC. MOVIMENTAÇÃO ativo em http://localhost:${PORT}`);
   });
+
+  // Start optional parallel Local LAN HTTPS listener (preserves plain HTTP on port 3000 for healthchecks)
+  const httpsCfg = getHttpsConfig();
+  if (httpsCfg.enabled && httpsCfg.port !== PORT) {
+    try {
+      const certStatus = ensureLocalHttpsCertificate(false);
+      if (certStatus.exists) {
+        const key = fs.readFileSync(certStatus.keyPath, 'utf8');
+        const cert = fs.readFileSync(certStatus.certPath, 'utf8');
+        httpsServer = https.createServer({ key, cert }, app);
+        httpsServer.on('error', (err) => {
+          writeSystemLog('WARN', 'Aviso ao iniciar listener HTTPS local paralelo', { error: err.message });
+        });
+        httpsServer.listen(httpsCfg.port, '0.0.0.0', () => {
+          wssHttps = new WebSocketServer({ server: httpsServer!, path: '/ws' });
+          wssHttps.on('error', (err) => {
+            writeSystemLog('WARN', 'Erro no WebSocket HTTPS local', { error: err.message });
+          });
+          wssHttps.on('connection', (socket) => {
+            socket.send(JSON.stringify({ type: 'connected', timestamp: new Date().toISOString() }));
+          });
+          writeSystemLog('INFO', `Servidor HTTPS LAN ativo na porta ${httpsCfg.port}`);
+          console.log(`[TEC] HTTPS local disponível em https://localhost:${httpsCfg.port}`);
+        });
+      }
+    } catch (err) {
+      writeSystemLog('WARN', 'Não foi possível iniciar HTTPS local paralelo', { error: String(err) });
+    }
+  }
 }
 
 bootstrapServer();

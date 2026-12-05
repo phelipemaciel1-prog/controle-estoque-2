@@ -1,4 +1,4 @@
-import { apiFetch } from '../../lib/api';
+import { apiFetch, buildAuthenticatedFileUrl } from '../../lib/api';
 import type { AppConfig, AttachmentSlotKey, ServiceOrder } from '../types';
 
 export interface StockMaintenanceEquipment {
@@ -39,6 +39,17 @@ export interface ServerAttachmentPayload {
   mimeType: string;
   uploadedAt: string;
   dataUrl: string;
+}
+
+export interface ServerAttachmentListItem {
+  order_id: string;
+  slot: AttachmentSlotKey;
+  file_name: string;
+  mime_type: string;
+  size_bytes: number;
+  uploaded_at: string;
+  rg?: string;
+  uploaded_by?: string;
 }
 
 export async function fetchServerSyncState(): Promise<ServerSyncState | null> {
@@ -83,6 +94,42 @@ export async function syncStockConditionFromOficina(payload: {
   }
 }
 
+export async function uploadServerAttachmentFile(
+  orderId: string,
+  slot: AttachmentSlotKey,
+  fileName: string,
+  fileOrBlob: Blob,
+  rg = ''
+): Promise<{
+  ok: boolean;
+  orderId: string;
+  slot: AttachmentSlotKey;
+  fileName: string;
+  mimeType: string;
+  size: number;
+  uploadedAt: string;
+  rg?: string;
+  uploadedBy?: string;
+}> {
+  const formData = new FormData();
+  const namedFile =
+    fileOrBlob instanceof File && fileOrBlob.name === fileName
+      ? fileOrBlob
+      : new File([fileOrBlob], fileName, { type: fileOrBlob.type || 'application/octet-stream' });
+  formData.append('file', namedFile, fileName);
+  if (rg.trim()) {
+    formData.append('rg', rg.trim());
+  }
+
+  return await apiFetch(
+    `/api/oficina/attachments/${encodeURIComponent(orderId)}/${encodeURIComponent(slot)}/upload`,
+    {
+      method: 'POST',
+      body: formData,
+    }
+  );
+}
+
 export async function uploadServerAttachment(
   orderId: string,
   slot: AttachmentSlotKey,
@@ -101,6 +148,33 @@ export async function uploadServerAttachment(
     return true;
   } catch {
     return false;
+  }
+}
+
+export function getServerAttachmentRawUrl(
+  orderId: string,
+  slot: AttachmentSlotKey,
+  download = false
+): string {
+  const base = `/api/oficina/attachments/${encodeURIComponent(orderId)}/${encodeURIComponent(slot)}/raw`;
+  return buildAuthenticatedFileUrl(download ? `${base}?download=1` : base);
+}
+
+export async function fetchServerAttachmentList(params?: {
+  orderId?: string;
+  rg?: string;
+}): Promise<ServerAttachmentListItem[]> {
+  try {
+    const qs = new URLSearchParams();
+    if (params?.orderId) qs.set('orderId', params.orderId);
+    if (params?.rg) qs.set('rg', params.rg);
+    const query = qs.toString();
+    const res = await apiFetch<{ attachments: ServerAttachmentListItem[] }>(
+      `/api/oficina/attachments/list${query ? `?${query}` : ''}`
+    );
+    return res.attachments || [];
+  } catch {
+    return [];
   }
 }
 

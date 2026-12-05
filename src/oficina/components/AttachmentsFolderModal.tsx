@@ -15,7 +15,11 @@ import {
   clearLinkedLocalFolder,
   syncAllAttachmentsToLocalFolder,
   listFilesFromLinkedFolder,
+  fetchServerAttachmentList,
+  getServerAttachmentRawUrl,
+  getAttachmentFile,
 } from '../utils/attachmentsDb';
+import type { ServerAttachmentListItem } from '../utils/networkSync';
 import {
   X,
   FolderOpen,
@@ -57,6 +61,7 @@ export const AttachmentsFolderModal: React.FC<AttachmentsFolderModalProps> = ({
 }) => {
   const [activeView, setActiveView] = useState<'system' | 'pc_folder'>('system');
   const [records, setRecords] = useState<StoredAttachmentRecord[]>([]);
+  const [serverItems, setServerItems] = useState<ServerAttachmentListItem[]>([]);
   const [selectedOrderId, setSelectedOrderId] = useState<string | null>(null);
   const [search, setSearch] = useState('');
   const [thumbUrls, setThumbUrls] = useState<Record<string, string>>({});
@@ -99,6 +104,12 @@ export const AttachmentsFolderModal: React.FC<AttachmentsFolderModalProps> = ({
       })
       .catch(err => console.error(err));
 
+    fetchServerAttachmentList()
+      .then(list => {
+        if (!cancelled) setServerItems(list);
+      })
+      .catch(() => {});
+
     getLinkedLocalFolder()
       .then(async handle => {
         if (cancelled) return;
@@ -140,25 +151,69 @@ export const AttachmentsFolderModal: React.FC<AttachmentsFolderModalProps> = ({
     return map;
   }, [orders]);
 
+  type MergedAttachmentEntry = {
+    id: string;
+    orderId: string;
+    slot: AttachmentSlotKey;
+    fileName: string;
+    mimeType: string;
+    sizeBytes: number;
+    uploadedAt: string;
+    localRecord?: StoredAttachmentRecord;
+    rawUrl: string;
+  };
+
   const groupedByOrder = useMemo(() => {
+    const itemMap = new Map<string, MergedAttachmentEntry>();
+
+    for (const rec of records) {
+      itemMap.set(rec.id, {
+        id: rec.id,
+        orderId: rec.orderId,
+        slot: rec.slot,
+        fileName: rec.fileName,
+        mimeType: rec.mimeType,
+        sizeBytes: rec.blob.size,
+        uploadedAt: rec.uploadedAt,
+        localRecord: rec,
+        rawUrl: getServerAttachmentRawUrl(rec.orderId, rec.slot, false),
+      });
+    }
+
+    for (const srv of serverItems) {
+      const id = `${srv.order_id}::${srv.slot}`;
+      if (!itemMap.has(id)) {
+        itemMap.set(id, {
+          id,
+          orderId: srv.order_id,
+          slot: srv.slot,
+          fileName: srv.file_name,
+          mimeType: srv.mime_type || 'application/octet-stream',
+          sizeBytes: srv.size_bytes || 0,
+          uploadedAt: srv.uploaded_at || new Date().toISOString(),
+          rawUrl: getServerAttachmentRawUrl(srv.order_id, srv.slot, false),
+        });
+      }
+    }
+
     const map = new Map<
       string,
       {
         orderId: string;
         order: ServiceOrder | undefined;
-        items: StoredAttachmentRecord[];
+        items: MergedAttachmentEntry[];
       }
     >();
 
-    for (const rec of records) {
-      const existing = map.get(rec.orderId);
+    for (const entry of itemMap.values()) {
+      const existing = map.get(entry.orderId);
       if (existing) {
-        existing.items.push(rec);
+        existing.items.push(entry);
       } else {
-        map.set(rec.orderId, {
-          orderId: rec.orderId,
-          order: orderMap.get(rec.orderId),
-          items: [rec],
+        map.set(entry.orderId, {
+          orderId: entry.orderId,
+          order: orderMap.get(entry.orderId),
+          items: [entry],
         });
       }
     }
@@ -183,7 +238,7 @@ export const AttachmentsFolderModal: React.FC<AttachmentsFolderModalProps> = ({
         const bName = b.order?.osOrcamento || b.order?.rg || b.orderId;
         return aName.localeCompare(bName, 'pt-BR', { numeric: true });
       });
-  }, [records, orderMap, search]);
+  }, [records, serverItems, orderMap, search]);
 
   const filteredPcFiles = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -266,11 +321,18 @@ export const AttachmentsFolderModal: React.FC<AttachmentsFolderModalProps> = ({
     setStatusMsg('Vínculo com a pasta removido.');
   };
 
-  const handleDownloadRecord = (rec: StoredAttachmentRecord) => {
+  const handleDownloadEntry = async (entry: {
+    orderId: string;
+    slot: AttachmentSlotKey;
+    fileName: string;
+    localRecord?: StoredAttachmentRecord;
+  }) => {
+    const rec = entry.localRecord || (await getAttachmentFile(entry.orderId, entry.slot));
+    if (!rec) return;
     const url = URL.createObjectURL(rec.blob);
     const link = document.createElement('a');
     link.href = url;
-    link.download = rec.fileName;
+    link.download = entry.fileName || rec.fileName;
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
@@ -287,9 +349,12 @@ export const AttachmentsFolderModal: React.FC<AttachmentsFolderModalProps> = ({
 
   return (
     <div className="no-print fixed inset-0 bg-slate-900/65 backdrop-blur-sm z-[60] flex items-center justify-center p-2 sm:p-4">
-      <div className="bg-white rounded-2xl shadow-2xl w-full max-w-5xl h-[88vh] flex flex-col overflow-hidden">
+      <div className="bg-white dark:bg-slate-900 dark:border dark:border-slate-800 rounded-2xl shadow-2xl w-full max-w-5xl h-[88vh] flex flex-col overflow-hidden">
         {/* Header */}
-        <div className="bg-[#17324f] text-white px-5 sm:px-6 py-4 flex items-center justify-between gap-3 shrink-0">
+        <div
+          style={{ backgroundColor: 'var(--tec-primary)' }}
+          className="text-white px-5 sm:px-6 py-4 flex items-center justify-between gap-3 shrink-0"
+        >
           <div className="flex items-center space-x-3 min-w-0">
             <div className="w-10 h-10 bg-amber-500 rounded-xl flex items-center justify-center text-white shadow shrink-0">
               <FolderOpen className="w-5 h-5" />
@@ -301,7 +366,7 @@ export const AttachmentsFolderModal: React.FC<AttachmentsFolderModalProps> = ({
                   : 'Pasta de Anexos & Pasta do Computador'}
               </h3>
               <p className="text-xs text-amber-300 truncate">
-                Navegue pelas pastas de cada OS ou vincule uma pasta real do Windows para abrir e procurar manualmente
+                Navegue pelas pastas de cada OS (sincronizadas no servidor LAN) ou vincule uma pasta real do Windows
               </p>
             </div>
           </div>
@@ -315,7 +380,7 @@ export const AttachmentsFolderModal: React.FC<AttachmentsFolderModalProps> = ({
         </div>
 
         {/* View Tabs + Search */}
-        <div className="px-4 sm:px-6 py-3 bg-slate-50 border-b border-slate-200 flex flex-col md:flex-row md:items-center justify-between gap-3 shrink-0">
+        <div className="px-4 sm:px-6 py-3 bg-slate-50 dark:bg-slate-800/60 border-b border-slate-200 dark:border-slate-800 flex flex-col md:flex-row md:items-center justify-between gap-3 shrink-0">
           <div className="flex items-center space-x-2">
             <button
               type="button"
@@ -323,10 +388,11 @@ export const AttachmentsFolderModal: React.FC<AttachmentsFolderModalProps> = ({
                 setActiveView('system');
                 setSelectedOrderId(null);
               }}
+              style={activeView === 'system' ? { backgroundColor: 'var(--tec-button-bg)' } : undefined}
               className={`px-3.5 py-2 rounded-xl text-xs font-bold flex items-center space-x-1.5 transition ${
                 activeView === 'system'
-                  ? 'bg-[#17324f] text-white shadow-sm'
-                  : 'bg-white border border-slate-200 text-slate-700 hover:bg-slate-100'
+                  ? 'text-white shadow-sm'
+                  : 'bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700'
               }`}
             >
               <FolderOpen className="w-4 h-4 text-amber-400" />
@@ -335,10 +401,11 @@ export const AttachmentsFolderModal: React.FC<AttachmentsFolderModalProps> = ({
             <button
               type="button"
               onClick={() => setActiveView('pc_folder')}
+              style={activeView === 'pc_folder' ? { backgroundColor: 'var(--tec-button-bg)' } : undefined}
               className={`px-3.5 py-2 rounded-xl text-xs font-bold flex items-center space-x-1.5 transition ${
                 activeView === 'pc_folder'
-                  ? 'bg-[#17324f] text-white shadow-sm'
-                  : 'bg-white border border-slate-200 text-slate-700 hover:bg-slate-100'
+                  ? 'text-white shadow-sm'
+                  : 'bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700'
               }`}
             >
               <HardDrive className="w-4 h-4 text-emerald-400" />
@@ -355,7 +422,7 @@ export const AttachmentsFolderModal: React.FC<AttachmentsFolderModalProps> = ({
               value={search}
               onChange={e => setSearch(e.target.value)}
               placeholder="Buscar por OS, RG, Logo ou nome do arquivo..."
-              className="w-full bg-white border border-slate-200 rounded-xl pl-9 pr-3 py-2 text-xs font-medium text-slate-700 focus:outline-none focus:border-amber-500"
+              className="w-full bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl pl-9 pr-3 py-2 text-xs font-medium text-slate-700 dark:text-slate-100 focus:outline-none focus:border-amber-500"
             />
           </div>
         </div>
@@ -364,13 +431,13 @@ export const AttachmentsFolderModal: React.FC<AttachmentsFolderModalProps> = ({
         {(statusMsg || errorMsg) && (
           <div className="px-4 sm:px-6 pt-3 shrink-0 space-y-2">
             {statusMsg && (
-              <div className="bg-emerald-50 border border-emerald-200 text-emerald-800 px-3.5 py-2.5 rounded-xl text-xs font-bold flex items-center space-x-2">
+              <div className="bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 text-emerald-800 dark:text-emerald-200 px-3.5 py-2.5 rounded-xl text-xs font-bold flex items-center space-x-2">
                 <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
                 <span>{statusMsg}</span>
               </div>
             )}
             {errorMsg && (
-              <div className="bg-rose-50 border border-rose-200 text-rose-800 px-3.5 py-2.5 rounded-xl text-xs font-bold flex items-center space-x-2">
+              <div className="bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 text-rose-800 dark:text-rose-200 px-3.5 py-2.5 rounded-xl text-xs font-bold flex items-center space-x-2">
                 <AlertCircle className="w-4 h-4 text-rose-600 shrink-0" />
                 <span>{errorMsg}</span>
               </div>
@@ -379,27 +446,27 @@ export const AttachmentsFolderModal: React.FC<AttachmentsFolderModalProps> = ({
         )}
 
         {/* Body */}
-        <div className="flex-1 overflow-y-auto p-4 sm:p-6 bg-white">
+        <div className="flex-1 overflow-y-auto p-4 sm:p-6 bg-white dark:bg-slate-900">
           {activeView === 'system' ? (
             activeGroup ? (
               /* Inside an OS folder */
               <div className="space-y-4">
-                <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-slate-200">
+                <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-slate-200 dark:border-slate-800">
                   <div className="flex items-center space-x-3">
                     <button
                       type="button"
                       onClick={() => setSelectedOrderId(null)}
-                      className="px-3 py-1.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold flex items-center space-x-1"
+                      className="px-3 py-1.5 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 text-xs font-bold flex items-center space-x-1"
                     >
                       <ArrowLeft className="w-4 h-4" />
                       <span>Voltar às Pastas</span>
                     </button>
                     <div>
-                      <h4 className="text-sm sm:text-base font-black text-slate-900">
+                      <h4 className="text-sm sm:text-base font-black text-slate-900 dark:text-slate-100">
                         Pasta OS {activeGroup.order?.osOrcamento || activeGroup.order?.rg || activeGroup.orderId}
                       </h4>
                       {activeGroup.order && (
-                        <p className="text-xs text-slate-500">
+                        <p className="text-xs text-slate-500 dark:text-slate-400">
                           {activeGroup.order.cdd} • {activeGroup.order.marca} {activeGroup.order.modelo} • RG:{' '}
                           {activeGroup.order.rg || '-'}
                         </p>
@@ -424,25 +491,25 @@ export const AttachmentsFolderModal: React.FC<AttachmentsFolderModalProps> = ({
 
                 <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
                   {activeGroup.items.map(rec => {
-                    const isImg = rec.mimeType.startsWith('image/');
-                    const thumb = thumbUrls[rec.id];
+                    const isImg = rec.mimeType.startsWith('image/') || /\.(png|jpe?g|webp|gif|bmp)$/i.test(rec.fileName);
+                    const thumb = thumbUrls[rec.id] || (isImg ? rec.rawUrl : '');
                     const meta: OrderAttachmentMeta = {
                       slot: rec.slot,
                       fileName: rec.fileName,
                       originalName: rec.fileName,
                       mimeType: rec.mimeType,
-                      size: rec.blob.size,
+                      size: rec.sizeBytes,
                       uploadedAt: rec.uploadedAt,
                     };
 
                     return (
                       <div
                         key={rec.id}
-                        className="rounded-2xl border border-slate-200 bg-slate-50 overflow-hidden flex flex-col justify-between shadow-sm"
+                        className="rounded-2xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 overflow-hidden flex flex-col justify-between shadow-sm"
                       >
                         <div
                           onClick={() => onOpenAttachment(rec.orderId, meta)}
-                          className="h-44 bg-slate-200/70 flex items-center justify-center cursor-pointer overflow-hidden relative group"
+                          className="h-44 bg-slate-200/70 dark:bg-slate-800/80 flex items-center justify-center cursor-pointer overflow-hidden relative group"
                         >
                           {isImg && thumb ? (
                             <img
@@ -451,19 +518,19 @@ export const AttachmentsFolderModal: React.FC<AttachmentsFolderModalProps> = ({
                               className="w-full h-full object-contain group-hover:scale-105 transition"
                             />
                           ) : (
-                            <div className="flex flex-col items-center text-slate-500 space-y-1">
+                            <div className="flex flex-col items-center text-slate-500 dark:text-slate-400 space-y-1">
                               <FileText className="w-12 h-12 text-rose-500" />
                               <span className="text-xs font-bold uppercase">Documento PDF</span>
                             </div>
                           )}
                         </div>
-                        <div className="p-3 bg-white border-t border-slate-200 space-y-2">
+                        <div className="p-3 bg-white dark:bg-slate-900 border-t border-slate-200 dark:border-slate-700 space-y-2">
                           <div>
-                            <p className="text-xs font-bold text-slate-800 truncate" title={rec.fileName}>
+                            <p className="text-xs font-bold text-slate-800 dark:text-slate-100 truncate" title={rec.fileName}>
                               {rec.fileName}
                             </p>
                             <p className="text-[11px] text-slate-400">
-                              {(rec.blob.size / 1024).toFixed(1)} KB •{' '}
+                              {(rec.sizeBytes / 1024).toFixed(1)} KB •{' '}
                               {new Date(rec.uploadedAt).toLocaleDateString('pt-BR')}
                             </p>
                           </div>
@@ -471,8 +538,10 @@ export const AttachmentsFolderModal: React.FC<AttachmentsFolderModalProps> = ({
                             {pickTargetSlot && onPickFileForSlot ? (
                               <button
                                 type="button"
-                                onClick={() => {
-                                  const f = new File([rec.blob], rec.fileName, { type: rec.mimeType });
+                                onClick={async () => {
+                                  const resolved = rec.localRecord || (await getAttachmentFile(rec.orderId, rec.slot));
+                                  if (!resolved) return;
+                                  const f = new File([resolved.blob], rec.fileName, { type: rec.mimeType });
                                   onPickFileForSlot(pickTargetSlot, f);
                                   onClose();
                                 }}
@@ -485,15 +554,15 @@ export const AttachmentsFolderModal: React.FC<AttachmentsFolderModalProps> = ({
                             <button
                               type="button"
                               onClick={() => onOpenAttachment(rec.orderId, meta)}
-                              className="flex-1 px-2.5 py-1.5 rounded-lg bg-indigo-50 hover:bg-indigo-600 hover:text-white text-indigo-700 text-xs font-bold flex items-center justify-center space-x-1 transition"
+                              className="flex-1 px-2.5 py-1.5 rounded-lg bg-indigo-50 dark:bg-indigo-950/50 hover:bg-indigo-600 hover:text-white text-indigo-700 dark:text-indigo-300 text-xs font-bold flex items-center justify-center space-x-1 transition"
                             >
                               <Eye className="w-3.5 h-3.5" />
                               <span>Abrir</span>
                             </button>
                             <button
                               type="button"
-                              onClick={() => handleDownloadRecord(rec)}
-                              className="px-2.5 py-1.5 rounded-lg bg-emerald-50 hover:bg-emerald-600 hover:text-white text-emerald-700 text-xs font-bold transition"
+                              onClick={() => void handleDownloadEntry(rec)}
+                              className="px-2.5 py-1.5 rounded-lg bg-emerald-50 dark:bg-emerald-950/50 hover:bg-emerald-600 hover:text-white text-emerald-700 dark:text-emerald-300 text-xs font-bold transition"
                               title="Baixar arquivo"
                             >
                               <Download className="w-3.5 h-3.5" />
@@ -507,8 +576,8 @@ export const AttachmentsFolderModal: React.FC<AttachmentsFolderModalProps> = ({
               </div>
             ) : groupedByOrder.length === 0 ? (
               <div className="text-center py-14 text-slate-400 space-y-2">
-                <FolderOpen className="w-12 h-12 mx-auto text-slate-300" />
-                <p className="text-sm font-bold text-slate-500">
+                <FolderOpen className="w-12 h-12 mx-auto text-slate-300 dark:text-slate-600" />
+                <p className="text-sm font-bold text-slate-500 dark:text-slate-300">
                   Nenhuma pasta com anexos encontrada no sistema.
                 </p>
                 <p className="text-xs">
@@ -525,19 +594,19 @@ export const AttachmentsFolderModal: React.FC<AttachmentsFolderModalProps> = ({
                       key={group.orderId}
                       type="button"
                       onClick={() => setSelectedOrderId(group.orderId)}
-                      className="text-left rounded-2xl border border-slate-200 bg-slate-50/70 hover:bg-amber-50/60 hover:border-amber-300 p-4 transition flex items-start space-x-3 group"
+                      className="text-left rounded-2xl border border-slate-200 dark:border-slate-700 bg-slate-50/70 dark:bg-slate-800/70 hover:bg-amber-50/60 dark:hover:bg-slate-800 hover:border-amber-300 p-4 transition flex items-start space-x-3 group"
                     >
-                      <div className="w-11 h-11 rounded-xl bg-amber-100 text-amber-700 flex items-center justify-center shrink-0 group-hover:bg-amber-500 group-hover:text-white transition">
+                      <div className="w-11 h-11 rounded-xl bg-amber-100 dark:bg-amber-950/60 text-amber-700 dark:text-amber-300 flex items-center justify-center shrink-0 group-hover:bg-amber-500 group-hover:text-white transition">
                         <FolderOpen className="w-6 h-6" />
                       </div>
                       <div className="min-w-0 flex-1">
-                        <p className="text-sm font-black text-slate-900 truncate">
+                        <p className="text-sm font-black text-slate-900 dark:text-slate-100 truncate">
                           OS {o?.osOrcamento || o?.rg || group.orderId}
                         </p>
-                        <p className="text-xs text-slate-600 truncate">
+                        <p className="text-xs text-slate-600 dark:text-slate-400 truncate">
                           {o ? `${o.cdd || '-'} • ${o.marca || '-'}` : 'OS removida / arquivada'}
                         </p>
-                        <span className="inline-block mt-1.5 text-[11px] font-bold bg-white border border-slate-200 px-2 py-0.5 rounded-md text-slate-700">
+                        <span className="inline-block mt-1.5 text-[11px] font-bold bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 px-2 py-0.5 rounded-md text-slate-700 dark:text-slate-200">
                           {group.items.length} arquivo(s)
                         </span>
                       </div>
@@ -549,9 +618,9 @@ export const AttachmentsFolderModal: React.FC<AttachmentsFolderModalProps> = ({
           ) : (
             /* PC Folder View */
             <div className="space-y-4">
-              <div className="rounded-2xl border border-slate-200 bg-slate-50 p-4 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+              <div className="rounded-2xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/60 p-4 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
                 <div>
-                  <h4 className="text-sm font-extrabold text-slate-900 flex items-center space-x-2">
+                  <h4 className="text-sm font-extrabold text-slate-900 dark:text-slate-100 flex items-center space-x-2">
                     <HardDrive className="w-4 h-4 text-emerald-600" />
                     <span>
                       {linkedFolderName
@@ -559,7 +628,7 @@ export const AttachmentsFolderModal: React.FC<AttachmentsFolderModalProps> = ({
                         : 'Vincule uma pasta real do seu Windows / PC'}
                     </span>
                   </h4>
-                  <p className="text-xs text-slate-600 mt-1">
+                  <p className="text-xs text-slate-600 dark:text-slate-400 mt-1">
                     Ao vincular uma pasta do seu computador, todos os novos anexos das OS também são salvos lá como arquivos normais (ex: <code>14200100_EQUIP.jpg</code>) e você pode abrir a pasta manualmente no Windows ou procurar fotos por aqui.
                   </p>
                 </div>
@@ -571,7 +640,8 @@ export const AttachmentsFolderModal: React.FC<AttachmentsFolderModalProps> = ({
                         type="button"
                         disabled={busy}
                         onClick={handleLinkFolder}
-                        className="px-3.5 py-2 bg-[#17324f] hover:bg-slate-800 text-white rounded-xl text-xs font-bold flex items-center space-x-1.5 transition"
+                        style={{ backgroundColor: 'var(--tec-button-bg)' }}
+                        className="px-3.5 py-2 hover:opacity-90 text-white rounded-xl text-xs font-bold flex items-center space-x-1.5 transition"
                       >
                         <FolderPlus className="w-4 h-4 text-amber-400" />
                         <span>{linkedFolderName ? 'Trocar Pasta' : 'Escolher Pasta no PC'}</span>

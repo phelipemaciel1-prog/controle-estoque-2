@@ -72,7 +72,7 @@ const SITUATION_COLOR_LABELS: { key: keyof SituationColorsConfig; label: string 
 ];
 
 const THEME_PRESETS = [
-  { name: 'Padrão (Azul & Âmbar)', headerBg: '#17324f', accentColor: '#f59e0b', pageBg: '#f1f5f9' },
+  { name: 'Padrão (Azul & Âmbar)', headerBg: '#1e3a5f', accentColor: '#f59e0b', pageBg: '#f1f5f9' },
   { name: 'Grafite & Esmeralda', headerBg: '#1e293b', accentColor: '#10b981', pageBg: '#f8fafc' },
   { name: 'Azul Corporativo', headerBg: '#0f2942', accentColor: '#0284c7', pageBg: '#f0f9ff' },
   { name: 'Industrial Escuro', headerBg: '#18181b', accentColor: '#ea580c', pageBg: '#f4f4f5' },
@@ -321,7 +321,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
   return (
     <div className="fixed inset-0 bg-slate-900/60 backdrop-blur-sm z-50 flex items-center justify-center p-2 sm:p-4 overflow-y-auto">
-      <div className="bg-white rounded-2xl shadow-2xl w-full max-w-6xl max-h-[94vh] flex flex-col overflow-hidden">
+      <div className="bg-white dark:bg-slate-900 rounded-2xl shadow-2xl w-full max-w-6xl max-h-[94vh] flex flex-col overflow-hidden border border-transparent dark:border-slate-800">
         {/* Header */}
         <div
           style={{ backgroundColor: theme.headerBg }}
@@ -351,18 +351,18 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         </div>
 
         {/* Body */}
-        <form onSubmit={handleSave} className="p-4 sm:p-6 overflow-y-auto space-y-6 flex-1 text-slate-700">
+        <form onSubmit={handleSave} className="p-4 sm:p-6 overflow-y-auto space-y-6 flex-1 text-slate-700 dark:text-slate-200">
           {/* Logo & General Preferences */}
           <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
             {/* Logo Card */}
-            <div className="bg-slate-50 border border-slate-200 rounded-2xl p-4 space-y-3">
-              <div className="flex items-center space-x-2 text-slate-800 font-bold text-xs uppercase">
+            <div className="bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 rounded-2xl p-4 space-y-3">
+              <div className="flex items-center space-x-2 text-slate-800 dark:text-slate-100 font-bold text-xs uppercase">
                 <ImagePlus className="w-4 h-4 text-amber-600" />
                 <span>Logo Personalizada (Opcional)</span>
               </div>
 
               <div className="flex items-center space-x-3">
-                <div className="w-16 h-16 rounded-xl border border-slate-200 bg-white flex items-center justify-center overflow-hidden shrink-0">
+                <div className="w-16 h-16 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 flex items-center justify-center overflow-hidden shrink-0">
                   {localConfig.customLogo ? (
                     <img
                       src={localConfig.customLogo}
@@ -377,7 +377,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 </div>
 
                 <div className="flex-1 space-y-2">
-                  <label className="inline-flex items-center space-x-1.5 px-3 py-2 bg-[#17324f] hover:bg-slate-800 text-white rounded-xl text-xs font-bold cursor-pointer transition">
+                  <label
+                    style={{ backgroundColor: 'var(--tec-primary)' }}
+                    className="inline-flex items-center space-x-1.5 px-3 py-2 hover:opacity-90 text-white rounded-xl text-xs font-bold cursor-pointer transition"
+                  >
                     <ImagePlus className="w-3.5 h-3.5 text-amber-400" />
                     <span>{localConfig.customLogo ? 'Trocar Logo' : 'Adicionar Logo'}</span>
                     <input
@@ -391,12 +394,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     <button
                       type="button"
                       onClick={() => setLocalConfig({ ...localConfig, customLogo: '' })}
-                      className="block text-xs font-bold text-rose-600 hover:text-rose-800"
+                      className="block text-xs font-bold text-rose-600 hover:text-rose-800 dark:text-rose-400"
                     >
                       Remover Logo
                     </button>
                   )}
-                  <p className="text-[11px] text-slate-500">
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400">
                     Aparece no cabeçalho e na impressão de relatórios.
                   </p>
                 </div>
@@ -404,39 +407,39 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             </div>
 
             {/* General Preferences */}
-            <div className="lg:col-span-2 bg-slate-50 border border-slate-200 rounded-2xl p-4 space-y-3">
-              <div className="flex items-center space-x-2 text-slate-800 font-bold text-xs uppercase">
+            <div className="lg:col-span-2 bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 rounded-2xl p-4 space-y-3">
+              <div className="flex items-center space-x-2 text-slate-800 dark:text-slate-100 font-bold text-xs uppercase">
                 <Sliders className="w-4 h-4 text-amber-600" />
                 <span>Preferências Gerais &amp; Cabeçalho</span>
               </div>
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
-                  <label className="block text-[11px] font-bold text-slate-500 uppercase mb-1">
+                  <label className="block text-[11px] font-bold text-slate-500 dark:text-slate-400 uppercase mb-1">
                     Título do Programa
                   </label>
                   <input
                     type="text"
                     value={localConfig.tituloSistema}
                     onChange={e => setLocalConfig({ ...localConfig, tituloSistema: e.target.value })}
-                    className="w-full bg-white border border-slate-200 rounded-xl px-3 py-2 text-xs font-bold text-slate-800 focus:outline-none focus:border-amber-500"
+                    className="w-full bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl px-3 py-2 text-xs font-bold text-slate-800 dark:text-slate-100 focus:outline-none focus:border-amber-500"
                   />
                 </div>
 
                 <div>
-                  <label className="block text-[11px] font-bold text-slate-500 uppercase mb-1">
+                  <label className="block text-[11px] font-bold text-slate-500 dark:text-slate-400 uppercase mb-1">
                     Subtítulo do Cabeçalho
                   </label>
                   <input
                     type="text"
                     value={localConfig.subtituloSistema}
                     onChange={e => setLocalConfig({ ...localConfig, subtituloSistema: e.target.value })}
-                    className="w-full bg-white border border-slate-200 rounded-xl px-3 py-2 text-xs font-semibold text-slate-800 focus:outline-none focus:border-amber-500"
+                    className="w-full bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl px-3 py-2 text-xs font-semibold text-slate-800 dark:text-slate-100 focus:outline-none focus:border-amber-500"
                   />
                 </div>
 
                 <div>
-                  <label className="block text-[11px] font-bold text-slate-500 uppercase mb-1">
+                  <label className="block text-[11px] font-bold text-slate-500 dark:text-slate-400 uppercase mb-1">
                     Linhas por Página Padrão
                   </label>
                   <select
@@ -444,7 +447,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     onChange={e =>
                       setLocalConfig({ ...localConfig, itensPorPaginaPadrao: Number(e.target.value) })
                     }
-                    className="w-full bg-white border border-slate-200 rounded-xl px-3 py-2 text-xs font-bold text-slate-800 focus:outline-none focus:border-amber-500"
+                    className="w-full bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl px-3 py-2 text-xs font-bold text-slate-800 dark:text-slate-100 focus:outline-none focus:border-amber-500"
                   >
                     <option value={15}>15 itens por página</option>
                     <option value={50}>50 itens por página</option>
@@ -453,7 +456,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 </div>
 
                 <div className="flex flex-col justify-end space-y-2 pb-1">
-                  <label className="flex items-center space-x-2 text-xs font-bold text-slate-700 cursor-pointer">
+                  <label className="flex items-center space-x-2 text-xs font-bold text-slate-700 dark:text-slate-200 cursor-pointer">
                     <input
                       type="checkbox"
                       checked={localConfig.bloquearOsDuplicada}
@@ -464,7 +467,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     />
                     <span>Bloquear OS duplicada</span>
                   </label>
-                  <label className="flex items-center space-x-2 text-xs font-semibold text-slate-600 cursor-pointer">
+                  <label className="flex items-center space-x-2 text-xs font-semibold text-slate-600 dark:text-slate-300 cursor-pointer">
                     <input
                       type="checkbox"
                       checked={propagateRename}
@@ -479,16 +482,16 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           </div>
 
           {/* Colors Customization */}
-          <div className="bg-slate-50 border border-slate-200 rounded-2xl p-4 space-y-4">
+          <div className="bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 rounded-2xl p-4 space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex items-center space-x-2 text-slate-800 font-bold text-xs uppercase">
+              <div className="flex items-center space-x-2 text-slate-800 dark:text-slate-100 font-bold text-xs uppercase">
                 <Palette className="w-4 h-4 text-amber-600" />
                 <span>Cores Padrão do Sistema &amp; Situações</span>
               </div>
               <button
                 type="button"
                 onClick={handleRestoreColorsOnly}
-                className="text-xs font-bold text-slate-600 hover:text-slate-900 bg-white border border-slate-200 px-3 py-1.5 rounded-lg"
+                className="text-xs font-bold text-slate-600 dark:text-slate-200 hover:text-slate-900 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 px-3 py-1.5 rounded-lg"
               >
                 Restaurar Cores Padrão
               </button>
@@ -496,8 +499,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
             {/* Theme Presets & Pickers */}
             <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-              <div className="bg-white border border-slate-200 rounded-xl p-3.5 space-y-3">
-                <span className="block text-[11px] font-bold text-slate-500 uppercase">
+              <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl p-3.5 space-y-3">
+                <span className="block text-[11px] font-bold text-slate-500 dark:text-slate-400 uppercase">
                   Cores do Tema Principal
                 </span>
                 <div className="flex flex-wrap gap-2">
@@ -515,7 +518,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                           },
                         }))
                       }
-                      className="inline-flex items-center space-x-1.5 px-2.5 py-1.5 rounded-lg border border-slate-200 hover:border-slate-400 text-[11px] font-bold text-slate-700 bg-slate-50"
+                      className="inline-flex items-center space-x-1.5 px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 hover:border-slate-400 text-[11px] font-bold text-slate-700 dark:text-slate-200 bg-slate-50 dark:bg-slate-800"
                     >
                       <span
                         className="w-3 h-3 rounded-full"
@@ -1006,11 +1009,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           </div>
 
           {/* Footer Save */}
-          <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3 pt-4 border-t border-slate-100">
+          <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3 pt-4 border-t border-slate-100 dark:border-slate-800">
             <button
               type="button"
               onClick={handleRestoreDefaults}
-              className="px-4 py-2.5 rounded-xl text-xs sm:text-sm font-bold text-slate-600 bg-slate-100 hover:bg-slate-200 transition flex items-center justify-center space-x-1.5"
+              className="px-4 py-2.5 rounded-xl text-xs sm:text-sm font-bold text-slate-600 dark:text-slate-200 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 transition flex items-center justify-center space-x-1.5"
             >
               <RotateCcw className="w-4 h-4 text-slate-500" />
               <span>Restaurar Tudo Padrão</span>
@@ -1020,7 +1023,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               <button
                 type="button"
                 onClick={onClose}
-                className="px-4 py-2.5 rounded-xl text-sm font-bold text-slate-600 hover:bg-slate-100 transition"
+                className="px-4 py-2.5 rounded-xl text-sm font-bold text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition"
               >
                 Cancelar
               </button>

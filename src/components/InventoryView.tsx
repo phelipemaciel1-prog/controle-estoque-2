@@ -1,32 +1,51 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { BrowserMultiFormatReader, type IScannerControls } from '@zxing/browser';
+import { BarcodeFormat, DecodeHintType } from '@zxing/library';
 import { createWorker } from 'tesseract.js';
 import {
+  AlertTriangle,
   Camera,
   CheckCircle2,
   ClipboardCheck,
   Flashlight,
+  Link2,
   PauseCircle,
   PlayCircle,
   Plus,
   QrCode,
+  ScanBarcode,
+  ShieldAlert,
   ShieldCheck,
   Sparkles,
   StopCircle,
+  Trash2,
+  Volume2,
+  VolumeX,
   X,
   Zap,
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
-import { apiFetch } from '../lib/api';
+import { ApiError, apiFetch } from '../lib/api';
 import {
   applyCameraZoomConstraint,
   captureZoomedOcrCanvas,
   extractRgFocusedText,
   inspectCameraZoomSupport,
+  parseScannedQrPayload,
   type ZoomRange,
 } from '../lib/ocrRg';
-import type { AuthUser, CatalogItem, InventoryScan, InventorySession } from '../types';
+import { playScannerTone, unlockScannerAudio } from '../lib/scannerAudio';
+import type {
+  AuthUser,
+  CatalogItem,
+  Equipment,
+  InventoryDuplicateLog,
+  InventoryScan,
+  InventorySession,
+} from '../types';
+
+type CameraScanMode = 'CODIGO_BARRAS' | 'QR_CODE' | 'OCR';
 
 interface InventoryViewProps {
   user: AuthUser;
@@ -42,9 +61,12 @@ interface InventoryDetailData {
     found: number;
     missing: number;
     unregistered: number;
+    pendingReview?: number;
     duplicates: number;
   };
   scans: InventoryScan[];
+  reviewQueue?: InventoryScan[];
+  duplicateLogs?: InventoryDuplicateLog[];
   missingEquipments: Array<{
     rg: string;
     cdd: string;
@@ -64,6 +86,28 @@ interface InventoryDetailData {
   unregisteredScans: InventoryScan[];
 }
 
+interface NotFoundPromptState {
+  scannedCode: string;
+  rawInput: string;
+  readMethod: 'CODIGO_BARRAS' | 'QR_CODE' | 'OCR' | 'MANUAL';
+  error: string;
+  closestMatches: Equipment[];
+  notes: string;
+}
+
+interface DuplicatePromptState {
+  rg: string;
+  readMethod: 'CODIGO_BARRAS' | 'QR_CODE' | 'OCR' | 'MANUAL';
+  error: string;
+  canOverride: boolean;
+  existingScan: InventoryScan | null;
+  equipment: Equipment | null;
+  overrideReason: string;
+}
+
+const MODE_STORAGE_KEY = 'tec_inv_camera_mode_v1';
+const SOUND_STORAGE_KEY = 'tec_scanner_sound_v1';
+
 export const InventoryView: React.FC<InventoryViewProps> = ({
   user,
   catalogs,
@@ -73,7 +117,9 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
   const [sessions, setSessions] = useState<InventorySession[]>([]);
   const [selectedId, setSelectedId] = useState<number | null>(null);
   const [detail, setDetail] = useState<InventoryDetailData | null>(null);
-  const [detailTab, setDetailTab] = useState<'faltantes' | 'encontrados' | 'nao_cadastrados'>('faltantes');
+  const [detailTab, setDetailTab] = useState<
+    'faltantes' | 'encontrados' | 'para_conferir' | 'nao_cadastrados' | 'duplicidades'
+  >('faltantes');
   const [scanCode, setScanCode] = useState('');
   const [scanFeedback, setScanFeedback] = useState('');
   const [scanError, setScanError] = useState('');
@@ -86,23 +132,77 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
     notes: '',
   });
 
-  // Camera scanner modal state for inventory
+  // 404 / 409 resolution modals + Review Queue linking inputs
+  const [notFoundPrompt, setNotFoundPrompt] = useState<NotFoundPromptState | null>(null);
+  const [duplicatePrompt, setDuplicatePrompt] = useState<DuplicatePromptState | null>(null);
+  const [linkInputs, setLinkInputs] = useState<Record<number, string>>({});
+  const [resolvingBusy, setResolvingBusy] = useState(false);
+
+  // Camera scanner state for inventory
   const [cameraActive, setCameraActive] = useState(false);
+  const [cameraMode, setCameraMode] = useState<CameraScanMode>(() => {
+    try {
+      const saved = localStorage.getItem(MODE_STORAGE_KEY);
+      if (saved === 'CODIGO_BARRAS' || saved === 'QR_CODE' || saved === 'OCR') return saved;
+    } catch {
+      // ignore
+    }
+    return 'CODIGO_BARRAS';
+  });
+  const [soundEnabled, setSoundEnabled] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem(SOUND_STORAGE_KEY) !== '0';
+    } catch {
+      return true;
+    }
+  });
   const [ocrBusy, setOcrBusy] = useState(false);
   const [flashMode, setFlashMode] = useState<'OFF' | 'TORCH' | 'AUTO'>('OFF');
   const [torchActive, setTorchActive] = useState(false);
   const [zoomLevel, setZoomLevel] = useState(1);
   const [hasHardwareZoom, setHasHardwareZoom] = useState(false);
   const [zoomRange, setZoomRange] = useState<ZoomRange>({ min: 1, max: 4, step: 0.2 });
+
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
-  const readerRef = useRef<BrowserMultiFormatReader | null>(null);
+  const ocrStreamRef = useRef<MediaStream | null>(null);
   const controlsRef = useRef<IScannerControls | null>(null);
   const autoFlashTimerRef = useRef<number | null>(null);
+  const lastScanRef = useRef<{ code: string; at: number }>({ code: '', at: 0 });
 
   const canRun = user.role === 'ADMINISTRADOR' || user.permissions.includes('run_inventory');
   const canApprove = user.role === 'ADMINISTRADOR' || user.permissions.includes('approve_inventory');
   const cddList = catalogs.filter((c) => c.catalog_type === 'CDD');
+
+  const playFeedback = useCallback(
+    (tone: 'valid' | 'duplicate' | 'not_found') => {
+      if (!soundEnabled) return;
+      playScannerTone(tone);
+    },
+    [soundEnabled]
+  );
+
+  const toggleSound = () => {
+    unlockScannerAudio();
+    setSoundEnabled((prev) => {
+      const next = !prev;
+      try {
+        localStorage.setItem(SOUND_STORAGE_KEY, next ? '1' : '0');
+      } catch {
+        // ignore
+      }
+      return next;
+    });
+  };
+
+  const selectMode = (mode: CameraScanMode) => {
+    setCameraMode(mode);
+    try {
+      localStorage.setItem(MODE_STORAGE_KEY, mode);
+    } catch {
+      // ignore
+    }
+  };
 
   const loadSessions = useCallback(async () => {
     const res = await apiFetch<{ inventories: InventorySession[] }>('/api/inventories');
@@ -157,21 +257,126 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
     await loadDetail();
   };
 
-  const handleQuickScan = async (codeVal: string, method: 'CODIGO_BARRAS' | 'OCR' | 'MANUAL' = 'MANUAL') => {
-    if (!selectedId || !codeVal.trim()) return;
+  const handleQuickScan = useCallback(
+    async (
+      codeVal: string,
+      method: 'CODIGO_BARRAS' | 'QR_CODE' | 'OCR' | 'MANUAL' = 'MANUAL',
+      options?: {
+        allowUnregistered?: boolean;
+        reviewOnly?: boolean;
+        overrideDuplicate?: boolean;
+        overrideReason?: string;
+        notes?: string;
+      }
+    ) => {
+      if (!selectedId || !codeVal.trim()) return;
+      const parsed = parseScannedQrPayload(codeVal.trim());
+      const effectiveCode = parsed.rg || codeVal.trim();
+
+      setScanError('');
+      setScanFeedback('');
+      try {
+        const res = await apiFetch<{
+          rg: string;
+          scanStatus: string;
+          reviewStatus?: string;
+          overriddenDuplicate?: boolean;
+        }>(`/api/inventories/${selectedId}/scan`, {
+          method: 'POST',
+          body: JSON.stringify({
+            rg: effectiveCode,
+            read_method: method,
+            notes:
+              options?.notes ||
+              (parsed.isOficinaQr && parsed.osOrcamento ? `QR Oficina OS ${parsed.osOrcamento}` : ''),
+            allowUnregistered: options?.allowUnregistered,
+            reviewOnly: options?.reviewOnly,
+            overrideDuplicate: options?.overrideDuplicate,
+            overrideReason: options?.overrideReason,
+          }),
+        });
+
+        playFeedback('valid');
+        setScanFeedback(
+          res.overriddenDuplicate
+            ? `Releitura autorizada registrada para RG ${res.rg}.`
+            : res.reviewStatus === 'PARA_CONFERIR'
+            ? `RG "${res.rg}" enviado para fila de conferência.`
+            : `RG ${res.rg} registrado (${res.scanStatus}) via ${method}.`
+        );
+        setScanCode('');
+        setNotFoundPrompt(null);
+        setDuplicatePrompt(null);
+        await loadSessions();
+        await loadDetail();
+      } catch (err) {
+        if (err instanceof ApiError) {
+          if (err.status === 404 && err.data.notFound) {
+            playFeedback('not_found');
+            setNotFoundPrompt({
+              scannedCode: String(err.data.scannedCode || effectiveCode),
+              rawInput: codeVal.trim(),
+              readMethod: method,
+              error: err.message,
+              closestMatches: Array.isArray(err.data.closestMatches)
+                ? (err.data.closestMatches as Equipment[])
+                : [],
+              notes: '',
+            });
+            setScanError(err.message);
+            return;
+          }
+          if (err.status === 409 && err.data.duplicate) {
+            playFeedback('duplicate');
+            setDuplicatePrompt({
+              rg: effectiveCode,
+              readMethod: method,
+              error: err.message,
+              canOverride: Boolean(err.data.canOverride),
+              existingScan: (err.data.existingScan as InventoryScan | undefined) || null,
+              equipment: (err.data.equipment as Equipment | undefined) || null,
+              overrideReason: '',
+            });
+            setScanError(err.message);
+            await loadDetail();
+            return;
+          }
+        }
+        playFeedback('not_found');
+        setScanError(err instanceof Error ? err.message : 'Erro ao bipar.');
+      }
+    },
+    [selectedId, playFeedback, loadSessions, loadDetail]
+  );
+
+  const handleResolveReview = async (
+    scanId: number,
+    action: 'VINCULAR_RG' | 'CONFIRMAR_NAO_CADASTRADO' | 'DESCARTAR',
+    targetRg?: string
+  ) => {
+    if (!selectedId) return;
+    setResolvingBusy(true);
     setScanError('');
-    setScanFeedback('');
     try {
-      const res = await apiFetch<{ rg: string; scanStatus: string }>(`/api/inventories/${selectedId}/scan`, {
-        method: 'POST',
-        body: JSON.stringify({ rg: codeVal.trim(), read_method: method }),
+      await apiFetch(`/api/inventories/${selectedId}/review/${scanId}`, {
+        method: 'PUT',
+        body: JSON.stringify({ action, targetRg }),
       });
-      setScanFeedback(`RG ${res.rg} registrado (${res.scanStatus}) via ${method}.`);
-      setScanCode('');
+      playFeedback('valid');
+      setScanFeedback(
+        action === 'VINCULAR_RG'
+          ? `Leitura vinculada ao RG ${targetRg} com sucesso.`
+          : action === 'CONFIRMAR_NAO_CADASTRADO'
+          ? 'Leitura confirmada como Não Cadastrado.'
+          : 'Leitura descartada da fila de conferência.'
+      );
       await loadSessions();
       await loadDetail();
     } catch (err) {
-      setScanError(err instanceof Error ? err.message : 'Erro ao bipar.');
+      playFeedback('not_found');
+      setScanError(err instanceof Error ? err.message : 'Erro ao resolver item em conferência.');
+    } finally {
+      setResolvingBusy(false);
     }
   };
 
@@ -182,7 +387,7 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
         setTorchActive(enabled);
         return true;
       }
-      const stream = videoRef.current?.srcObject as MediaStream | null;
+      const stream = (videoRef.current?.srcObject as MediaStream | null) || ocrStreamRef.current;
       const track = stream?.getVideoTracks?.()[0];
       if (!track) return false;
       const caps = track.getCapabilities?.() as (MediaTrackCapabilities & { torch?: boolean }) | undefined;
@@ -240,45 +445,130 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
     }
   };
 
-  const startInventoryCamera = async () => {
+  const stopInventoryCamera = useCallback(() => {
+    if (autoFlashTimerRef.current) {
+      window.clearTimeout(autoFlashTimerRef.current);
+      autoFlashTimerRef.current = null;
+    }
+    try {
+      controlsRef.current?.switchTorch?.(false).catch(() => {});
+      controlsRef.current?.stop();
+    } catch {
+      // ignore
+    }
+    if (ocrStreamRef.current) {
+      ocrStreamRef.current.getTracks().forEach((t) => t.stop());
+      ocrStreamRef.current = null;
+    }
+    if (videoRef.current?.srcObject) {
+      const stream = videoRef.current.srcObject as MediaStream;
+      stream.getTracks().forEach((t) => t.stop());
+      videoRef.current.srcObject = null;
+    }
+    controlsRef.current = null;
+    setTorchActive(false);
+    setZoomLevel(1);
+    setHasHardwareZoom(false);
+    setCameraActive(false);
+  }, []);
+
+  useEffect(() => {
+    return () => stopInventoryCamera();
+  }, [stopInventoryCamera]);
+
+  const setupZoomAndFlash = useCallback(async () => {
+    const zSupport = inspectCameraZoomSupport(videoRef.current);
+    setHasHardwareZoom(zSupport.supported);
+    setZoomRange(zSupport.range);
+    setZoomLevel(zSupport.range.min);
+
+    if (flashMode === 'TORCH') {
+      await applyTorch(true);
+    } else if (flashMode === 'AUTO') {
+      autoFlashTimerRef.current = window.setTimeout(async () => {
+        if (isCameraFrameDark()) {
+          await applyTorch(true);
+        }
+      }, 650);
+    }
+  }, [flashMode, applyTorch, isCameraFrameDark]);
+
+  const startInventoryCamera = async (targetMode: CameraScanMode = cameraMode) => {
+    unlockScannerAudio();
+    stopInventoryCamera();
+    selectMode(targetMode);
     setScanError('');
     setScanFeedback('');
+
+    if (!navigator.mediaDevices?.getUserMedia) {
+      setScanError('Câmera bloqueada pelo navegador. Para celular via Wi-Fi, acesse pelo endereço HTTPS seguro.');
+      return;
+    }
+
     try {
-      const reader = new BrowserMultiFormatReader();
-      readerRef.current = reader;
       setCameraActive(true);
 
+      if (targetMode === 'OCR') {
+        const stream = await navigator.mediaDevices.getUserMedia({
+          video: {
+            facingMode: { ideal: 'environment' },
+            width: { ideal: 1920 },
+            height: { ideal: 1080 },
+          },
+          audio: false,
+        });
+        ocrStreamRef.current = stream;
+        if (videoRef.current) {
+          videoRef.current.srcObject = stream;
+          await videoRef.current.play();
+        }
+        setScanFeedback('Modo OCR ativo: alinhe o RG na faixa horizontal e toque em "Capturar RG (OCR)".');
+        await setupZoomAndFlash();
+        return;
+      }
+
+      const hints = new Map();
+      if (targetMode === 'QR_CODE') {
+        hints.set(DecodeHintType.POSSIBLE_FORMATS, [BarcodeFormat.QR_CODE]);
+      } else {
+        hints.set(DecodeHintType.POSSIBLE_FORMATS, [
+          BarcodeFormat.CODE_128,
+          BarcodeFormat.CODE_39,
+          BarcodeFormat.EAN_13,
+          BarcodeFormat.EAN_8,
+          BarcodeFormat.ITF,
+          BarcodeFormat.CODABAR,
+          BarcodeFormat.QR_CODE,
+        ]);
+      }
+
+      const reader = new BrowserMultiFormatReader(hints);
       const controls = await reader.decodeFromConstraints(
         { video: { facingMode: { ideal: 'environment' } } },
         videoRef.current!,
         (result) => {
-          if (result) {
-            const text = result.getText().trim();
-            if (text) {
-              setScanCode(text);
-              handleQuickScan(text, 'CODIGO_BARRAS');
-            }
+          if (!result) return;
+          const rawText = result.getText().trim();
+          if (!rawText) return;
+
+          const now = Date.now();
+          if (lastScanRef.current.code === rawText && now - lastScanRef.current.at < 1500) {
+            return;
           }
+          lastScanRef.current = { code: rawText, at: now };
+
+          const fmt = String(result.getBarcodeFormat());
+          const method: 'QR_CODE' | 'CODIGO_BARRAS' =
+            fmt.includes('QR') || targetMode === 'QR_CODE' ? 'QR_CODE' : 'CODIGO_BARRAS';
+
+          setScanCode(parseScannedQrPayload(rawText).rg || rawText);
+          void handleQuickScan(rawText, method);
         }
       );
       controlsRef.current = controls;
-
-      const zSupport = inspectCameraZoomSupport(videoRef.current);
-      setHasHardwareZoom(zSupport.supported);
-      setZoomRange(zSupport.range);
-      setZoomLevel(zSupport.range.min);
-
-      if (flashMode === 'TORCH') {
-        await applyTorch(true);
-      } else if (flashMode === 'AUTO') {
-        autoFlashTimerRef.current = window.setTimeout(async () => {
-          if (isCameraFrameDark()) {
-            await applyTorch(true);
-          }
-        }, 650);
-      }
+      await setupZoomAndFlash();
     } catch (err) {
-      setCameraActive(false);
+      stopInventoryCamera();
       setScanError(err instanceof Error ? err.message : 'Não foi possível iniciar a câmera.');
     }
   };
@@ -291,39 +581,12 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
     }
   };
 
-  const stopInventoryCamera = useCallback(() => {
-    if (autoFlashTimerRef.current) {
-      window.clearTimeout(autoFlashTimerRef.current);
-      autoFlashTimerRef.current = null;
-    }
-    try {
-      controlsRef.current?.switchTorch?.(false).catch(() => {});
-      controlsRef.current?.stop();
-    } catch {
-      // ignore
-    }
-    if (videoRef.current?.srcObject) {
-      const stream = videoRef.current.srcObject as MediaStream;
-      stream.getTracks().forEach((t) => t.stop());
-      videoRef.current.srcObject = null;
-    }
-    controlsRef.current = null;
-    readerRef.current = null;
-    setTorchActive(false);
-    setZoomLevel(1);
-    setHasHardwareZoom(false);
-    setCameraActive(false);
-  }, []);
-
-  useEffect(() => {
-    return () => stopInventoryCamera();
-  }, [stopInventoryCamera]);
-
   const captureInventoryOcr = async () => {
     if (!videoRef.current || !canvasRef.current || !selectedId) return;
+    unlockScannerAudio();
     setOcrBusy(true);
     setScanError('');
-    setScanFeedback('Executando OCR focado em RG/números...');
+    setScanFeedback('Executando OCR focado na faixa central...');
     try {
       const video = videoRef.current;
       const canvas = canvasRef.current;
@@ -337,13 +600,17 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
       const extracted = extractRgFocusedText(data.text || '');
 
       if (!extracted) {
-        setScanError('Nenhum RG ou código numérico legível encontrado pelo OCR (palavras sem números são ignoradas).');
+        playFeedback('not_found');
+        setScanError(
+          'Nenhum RG ou código numérico legível encontrado na faixa central. Centralize os números na guia e tente novamente.'
+        );
         setScanFeedback('');
       } else {
         setScanCode(extracted);
-        handleQuickScan(extracted, 'OCR');
+        await handleQuickScan(extracted, 'OCR');
       }
     } catch (err) {
+      playFeedback('not_found');
       setScanError(err instanceof Error ? err.message : 'Falha no reconhecimento OCR.');
     } finally {
       setOcrBusy(false);
@@ -359,9 +626,18 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
         markMissingAsInvestigate: true,
       }),
     });
+    playFeedback('valid');
     await loadSessions();
     await loadDetail();
   };
+
+  const progressPct =
+    detail && detail.stats.expected > 0
+      ? Math.min(100, Math.round((detail.stats.found / detail.stats.expected) * 100))
+      : 0;
+
+  const reviewQueue = detail?.reviewQueue || [];
+  const duplicateLogs = detail?.duplicateLogs || [];
 
   return (
     <div className="space-y-4">
@@ -372,20 +648,34 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
             Módulo de Inventário (Semanal e Trimestral)
           </h2>
           <p className="text-xs text-slate-500 mt-0.5">
-            Contagem física simultânea entre computador e celulares via Wi-Fi com proteção contra leitura duplicada e etapa de conferência.
+            Contagem física simultânea com proteção anti-duplicidade, fila de conferência, leitura OCR/QR e alertas sonoros.
           </p>
         </div>
-        {canRun && (
+        <div className="flex items-center gap-2">
           <button
             type="button"
-            onClick={() => setCreateOpen(true)}
-            className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-white rounded-lg"
-            style={{ backgroundColor: 'var(--tec-button-bg)' }}
+            onClick={toggleSound}
+            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border text-xs font-semibold ${
+              soundEnabled
+                ? 'border-emerald-300 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/30 text-emerald-700 dark:text-emerald-300'
+                : 'border-slate-300 dark:border-slate-700 text-slate-500'
+            }`}
           >
-            <Plus className="w-4 h-4" />
-            Novo Inventário
+            {soundEnabled ? <Volume2 className="w-3.5 h-3.5" /> : <VolumeX className="w-3.5 h-3.5" />}
+            {soundEnabled ? 'Som Ativo' : 'Silenciado'}
           </button>
-        )}
+          {canRun && (
+            <button
+              type="button"
+              onClick={() => setCreateOpen(true)}
+              className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-white rounded-lg"
+              style={{ backgroundColor: 'var(--tec-button-bg)' }}
+            >
+              <Plus className="w-4 h-4" />
+              Novo Inventário
+            </button>
+          )}
+        </div>
       </div>
 
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
@@ -430,7 +720,8 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
               <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 dark:border-slate-800 pb-3">
                 <div>
                   <div className="font-display font-semibold text-base">
-                    {detail.inventory.title} <span className="font-mono text-xs text-slate-500">({detail.inventory.code})</span>
+                    {detail.inventory.title}{' '}
+                    <span className="font-mono text-xs text-slate-500">({detail.inventory.code})</span>
                   </div>
                   <div className="text-xs text-slate-500">
                     Responsável: {detail.inventory.responsible_name} · Filtro CDD: {detail.inventory.cdd_filter}
@@ -471,50 +762,113 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
                 )}
               </div>
 
-              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 text-center">
-                <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-800/50 border border-slate-200 dark:border-slate-800">
-                  <div className="text-[11px] text-slate-500">Previstos</div>
-                  <div className="text-xl font-bold tabular-nums">{detail.stats.expected}</div>
+              {/* Progress Bar */}
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between text-xs font-semibold">
+                  <span className="text-slate-600 dark:text-slate-300">
+                    Progresso da Contagem ({detail.stats.found} de {detail.stats.expected} previstos)
+                  </span>
+                  <span className="font-mono text-blue-700 dark:text-blue-400">{progressPct}%</span>
                 </div>
-                <div className="p-3 rounded-lg bg-emerald-50/70 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-900">
+                <div className="w-full h-2.5 rounded-full bg-slate-100 dark:bg-slate-800 overflow-hidden">
+                  <div
+                    className="h-full rounded-full transition-all duration-300 bg-emerald-600"
+                    style={{ width: `${progressPct}%` }}
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 text-center">
+                <div className="p-2.5 rounded-lg bg-slate-50 dark:bg-slate-800/50 border border-slate-200 dark:border-slate-800">
+                  <div className="text-[11px] text-slate-500">Previstos</div>
+                  <div className="text-lg font-bold tabular-nums">{detail.stats.expected}</div>
+                </div>
+                <div className="p-2.5 rounded-lg bg-emerald-50/70 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-900">
                   <div className="text-[11px] text-emerald-700 dark:text-emerald-300">Encontrados</div>
-                  <div className="text-xl font-bold tabular-nums text-emerald-700 dark:text-emerald-300">
+                  <div className="text-lg font-bold tabular-nums text-emerald-700 dark:text-emerald-300">
                     {detail.stats.found}
                   </div>
                 </div>
-                <div className="p-3 rounded-lg bg-amber-50/70 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-900">
-                  <div className="text-[11px] text-amber-700 dark:text-amber-300">Pendentes / Ausentes</div>
-                  <div className="text-xl font-bold tabular-nums text-amber-700 dark:text-amber-300">
+                <div className="p-2.5 rounded-lg bg-amber-50/70 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-900">
+                  <div className="text-[11px] text-amber-700 dark:text-amber-300">Pendentes</div>
+                  <div className="text-lg font-bold tabular-nums text-amber-700 dark:text-amber-300">
                     {detail.stats.missing}
                   </div>
                 </div>
-                <div className="p-3 rounded-lg bg-blue-50/70 dark:bg-blue-950/30 border border-blue-200 dark:border-blue-900">
-                  <div className="text-[11px] text-blue-700 dark:text-blue-300">Não Cadastrados</div>
-                  <div className="text-xl font-bold tabular-nums text-blue-700 dark:text-blue-300">
-                    {detail.stats.unregistered}
+                <div className="p-2.5 rounded-lg bg-purple-50/70 dark:bg-purple-950/30 border border-purple-200 dark:border-purple-900">
+                  <div className="text-[11px] text-purple-700 dark:text-purple-300">Para Conferir</div>
+                  <div className="text-lg font-bold tabular-nums text-purple-700 dark:text-purple-300">
+                    {reviewQueue.length}
+                  </div>
+                </div>
+                <div className="p-2.5 rounded-lg bg-rose-50/70 dark:bg-rose-950/30 border border-rose-200 dark:border-rose-900">
+                  <div className="text-[11px] text-rose-700 dark:text-rose-300">Duplicidades</div>
+                  <div className="text-lg font-bold tabular-nums text-rose-700 dark:text-rose-300">
+                    {duplicateLogs.length}
                   </div>
                 </div>
               </div>
 
               {canRun && detail.inventory.status === 'ABERTO' && (
                 <div className="space-y-3">
-                  <div className="flex flex-wrap gap-2">
-                    <button
-                      type="button"
-                      onClick={startInventoryCamera}
-                      className="inline-flex items-center gap-2 px-4 py-2 text-xs font-medium text-white rounded-lg"
-                      style={{ backgroundColor: 'var(--tec-button-bg)' }}
-                    >
-                      <Camera className="w-4 h-4" />
-                      Abrir Câmera para Bipar / OCR
-                    </button>
+                  {/* 3-mode HUD */}
+                  <div className="grid grid-cols-3 gap-1.5 p-1 rounded-xl bg-slate-100 dark:bg-slate-800/80 border border-slate-200 dark:border-slate-700 text-xs">
+                    {(
+                      [
+                        { id: 'CODIGO_BARRAS' as CameraScanMode, label: 'Cód. Barras', icon: ScanBarcode },
+                        { id: 'QR_CODE' as CameraScanMode, label: 'QR Code', icon: QrCode },
+                        { id: 'OCR' as CameraScanMode, label: 'OCR de RG', icon: Sparkles },
+                      ]
+                    ).map((m) => {
+                      const Icon = m.icon;
+                      const active = cameraMode === m.id;
+                      return (
+                        <button
+                          key={m.id}
+                          type="button"
+                          onClick={() => {
+                            if (cameraActive) {
+                              void startInventoryCamera(m.id);
+                            } else {
+                              selectMode(m.id);
+                            }
+                          }}
+                          className={`flex items-center justify-center gap-1.5 py-1.5 px-2 rounded-lg font-semibold transition ${
+                            active
+                              ? 'bg-white dark:bg-slate-900 text-blue-700 dark:text-blue-400 shadow-sm'
+                              : 'text-slate-600 dark:text-slate-300'
+                          }`}
+                        >
+                          <Icon className="w-3.5 h-3.5" />
+                          <span>{m.label}</span>
+                        </button>
+                      );
+                    })}
                   </div>
+
+                  {!cameraActive && (
+                    <div className="flex flex-wrap gap-2">
+                      <button
+                        type="button"
+                        onClick={() => startInventoryCamera(cameraMode)}
+                        className="inline-flex items-center gap-2 px-4 py-2 text-xs font-medium text-white rounded-lg"
+                        style={{ backgroundColor: 'var(--tec-button-bg)' }}
+                      >
+                        <Camera className="w-4 h-4" />
+                        Abrir Câmera ({cameraMode === 'OCR' ? 'OCR de RG' : cameraMode === 'QR_CODE' ? 'QR Code' : 'Código de Barras'})
+                      </button>
+                    </div>
+                  )}
 
                   {cameraActive && (
                     <div className="p-3 rounded-xl bg-slate-900 border border-slate-700 space-y-2">
                       <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-white">
                         <span>
-                          Câmera ativa para leitura contínua...
+                          {cameraMode === 'OCR'
+                            ? 'Modo OCR: centralize o RG na faixa...'
+                            : cameraMode === 'QR_CODE'
+                            ? 'Modo QR Code ativo (Estoque / Oficina)...'
+                            : 'Modo Código de Barras contínuo...'}
                           {torchActive && (
                             <span className="ml-2 text-amber-400 font-medium">Flash ligado</span>
                           )}
@@ -557,13 +911,34 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
                       <div className="relative rounded-lg overflow-hidden bg-black">
                         <video
                           ref={videoRef}
-                          className="w-full max-h-60 object-cover transition-transform duration-150 origin-center"
+                          className="w-full max-h-72 object-cover transition-transform duration-150 origin-center"
                           style={!hasHardwareZoom && zoomLevel > 1 ? { transform: `scale(${zoomLevel})` } : undefined}
                           muted
                           playsInline
                         />
-                        <div className="pointer-events-none absolute inset-0 flex items-center justify-center">
-                          <div className="w-4/5 max-w-xs h-14 border-2 border-emerald-400/70 rounded-lg shadow-[0_0_0_9999px_rgba(0,0,0,0.18)]" />
+                        <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center px-4">
+                          {cameraMode === 'QR_CODE' ? (
+                            <div className="w-40 h-40 border-2 border-indigo-400/85 rounded-2xl shadow-[0_0_0_9999px_rgba(0,0,0,0.3)]" />
+                          ) : (
+                            <>
+                              <div className="w-[84%] max-w-md h-14 border-2 border-emerald-400/90 rounded-xl shadow-[0_0_0_9999px_rgba(0,0,0,0.32)] flex items-center justify-center">
+                                <span className="text-[10px] font-mono font-bold uppercase text-emerald-200 bg-black/50 px-2 py-0.5 rounded">
+                                  {cameraMode === 'OCR' ? 'Alinhe o RG aqui' : 'Alinhe o código aqui'}
+                                </span>
+                              </div>
+                              {cameraMode === 'OCR' && (
+                                <button
+                                  type="button"
+                                  onClick={captureInventoryOcr}
+                                  disabled={ocrBusy}
+                                  className="pointer-events-auto mt-3 inline-flex items-center justify-center gap-2 px-5 py-2 text-xs font-bold rounded-full bg-emerald-600 text-white hover:bg-emerald-500 disabled:opacity-60 shadow-lg border border-emerald-300/60"
+                                >
+                                  <Camera className="w-3.5 h-3.5" />
+                                  {ocrBusy ? 'Lendo OCR...' : 'Capturar RG (OCR)'}
+                                </button>
+                              )}
+                            </>
+                          )}
                         </div>
                         <canvas ref={canvasRef} className="hidden" />
                       </div>
@@ -600,19 +975,27 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
                           {zoomLevel.toFixed(1)}x {hasHardwareZoom ? 'Ópt.' : 'Dig.'}
                         </span>
                       </div>
-                      <button
-                        type="button"
-                        onClick={captureInventoryOcr}
-                        disabled={ocrBusy}
-                        className="w-full py-2.5 px-4 bg-emerald-600 rounded-lg text-white text-xs font-semibold hover:bg-emerald-700 disabled:opacity-50 flex items-center justify-center gap-2 min-h-[42px]"
-                      >
-                        <Sparkles className="w-4 h-4" />
-                        {ocrBusy ? 'Lendo OCR (Foco em RG)...' : 'Capturar Texto / RG via OCR'}
-                      </button>
+                      {cameraMode !== 'OCR' && (
+                        <button
+                          type="button"
+                          onClick={captureInventoryOcr}
+                          disabled={ocrBusy}
+                          className="w-full py-2 px-4 bg-emerald-600/90 rounded-lg text-white text-xs font-semibold hover:bg-emerald-700 disabled:opacity-50 flex items-center justify-center gap-2"
+                        >
+                          <Sparkles className="w-4 h-4" />
+                          {ocrBusy ? 'Lendo OCR (Foco em RG)...' : 'Capturar Placa de RG via OCR agora'}
+                        </button>
+                      )}
                     </div>
                   )}
 
-                  <form onSubmit={(e) => { e.preventDefault(); handleQuickScan(scanCode, 'MANUAL'); }} className="flex gap-2">
+                  <form
+                    onSubmit={(e) => {
+                      e.preventDefault();
+                      void handleQuickScan(scanCode, 'MANUAL');
+                    }}
+                    className="flex gap-2"
+                  >
                     <div className="relative flex-1">
                       <QrCode className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
                       <input
@@ -635,46 +1018,38 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
 
               {scanFeedback && (
                 <div className="p-2.5 rounded-lg bg-emerald-50 dark:bg-emerald-950/40 text-xs text-emerald-800 dark:text-emerald-200 flex items-center gap-2">
-                  <CheckCircle2 className="w-4 h-4" />
-                  {scanFeedback}
+                  <CheckCircle2 className="w-4 h-4 shrink-0" />
+                  <span>{scanFeedback}</span>
                 </div>
               )}
               {scanError && (
-                <div className="p-2.5 rounded-lg bg-red-50 dark:bg-red-950/40 text-xs text-red-700 dark:text-red-300">
-                  {scanError}
+                <div className="p-2.5 rounded-lg bg-red-50 dark:bg-red-950/40 text-xs text-red-700 dark:text-red-300 flex items-center gap-2">
+                  <AlertTriangle className="w-4 h-4 shrink-0" />
+                  <span>{scanError}</span>
                 </div>
               )}
 
-              <div className="flex gap-2 border-b border-slate-200 dark:border-slate-800 text-xs font-medium">
-                <button
-                  type="button"
-                  onClick={() => setDetailTab('faltantes')}
-                  className={`px-3 py-2 border-b-2 ${
-                    detailTab === 'faltantes' ? 'border-blue-600 text-blue-600' : 'border-transparent text-slate-500'
-                  }`}
-                >
-                  Pendentes ({detail.missingEquipments.length})
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setDetailTab('encontrados')}
-                  className={`px-3 py-2 border-b-2 ${
-                    detailTab === 'encontrados' ? 'border-blue-600 text-blue-600' : 'border-transparent text-slate-500'
-                  }`}
-                >
-                  Encontrados ({detail.foundEquipments.length})
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setDetailTab('nao_cadastrados')}
-                  className={`px-3 py-2 border-b-2 ${
-                    detailTab === 'nao_cadastrados'
-                      ? 'border-blue-600 text-blue-600'
-                      : 'border-transparent text-slate-500'
-                  }`}
-                >
-                  Não Cadastrados ({detail.unregisteredScans.length})
-                </button>
+              <div className="flex flex-wrap gap-1 border-b border-slate-200 dark:border-slate-800 text-xs font-medium overflow-x-auto">
+                {[
+                  { id: 'faltantes' as const, label: `Pendentes (${detail.missingEquipments.length})` },
+                  { id: 'encontrados' as const, label: `Encontrados (${detail.foundEquipments.length})` },
+                  { id: 'para_conferir' as const, label: `Para Conferir (${reviewQueue.length})` },
+                  { id: 'nao_cadastrados' as const, label: `Não Cadastrados (${detail.unregisteredScans.length})` },
+                  { id: 'duplicidades' as const, label: `Duplicidades (${duplicateLogs.length})` },
+                ].map((t) => (
+                  <button
+                    key={t.id}
+                    type="button"
+                    onClick={() => setDetailTab(t.id)}
+                    className={`px-3 py-2 border-b-2 whitespace-nowrap ${
+                      detailTab === t.id
+                        ? 'border-blue-600 text-blue-600 dark:text-blue-400'
+                        : 'border-transparent text-slate-500'
+                    }`}
+                  >
+                    {t.label}
+                  </button>
+                ))}
               </div>
 
               <div className="max-h-80 overflow-y-auto divide-y divide-slate-100 dark:divide-slate-800 text-xs">
@@ -694,6 +1069,7 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
                       <span className="text-slate-500">{eq.status}</span>
                     </div>
                   ))}
+
                 {detailTab === 'encontrados' &&
                   detail.foundEquipments.map((eq) => (
                     <div key={eq.rg} className="py-2 flex items-center justify-between gap-2">
@@ -710,14 +1086,114 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
                       <span className="text-emerald-600 font-medium">Confirmado</span>
                     </div>
                   ))}
+
+                {detailTab === 'para_conferir' &&
+                  (reviewQueue.length === 0 ? (
+                    <div className="py-8 text-center text-slate-500">
+                      Nenhuma leitura pendente na fila de conferência.
+                    </div>
+                  ) : (
+                    reviewQueue.map((item) => (
+                      <div key={item.id} className="py-3 space-y-2">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div>
+                            <span className="font-mono font-bold text-purple-700 dark:text-purple-300">
+                              Lido: {item.rg}
+                            </span>{' '}
+                            <span className="text-slate-500">
+                              · {item.read_method} · por {item.scanned_by} em{' '}
+                              {new Date(item.scanned_at).toLocaleString('pt-BR')}
+                            </span>
+                          </div>
+                        </div>
+                        {canRun && (
+                          <div className="flex flex-wrap items-center gap-2">
+                            <input
+                              type="text"
+                              value={linkInputs[item.id] ?? ''}
+                              onChange={(e) =>
+                                setLinkInputs((prev) => ({ ...prev, [item.id]: e.target.value }))
+                              }
+                              placeholder="RG correto no Estoque..."
+                              className="px-2.5 py-1 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 font-mono text-xs"
+                            />
+                            <button
+                              type="button"
+                              disabled={resolvingBusy || !(linkInputs[item.id] || '').trim()}
+                              onClick={() =>
+                                handleResolveReview(item.id, 'VINCULAR_RG', (linkInputs[item.id] || '').trim())
+                              }
+                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-blue-600 text-white font-semibold disabled:opacity-50"
+                            >
+                              <Link2 className="w-3 h-3" />
+                              Vincular ao RG
+                            </button>
+                            <button
+                              type="button"
+                              disabled={resolvingBusy}
+                              onClick={() => handleResolveReview(item.id, 'CONFIRMAR_NAO_CADASTRADO')}
+                              className="px-2.5 py-1 rounded-lg border border-amber-400 text-amber-700 dark:text-amber-300 font-semibold"
+                            >
+                              Confirmar Não Cadastrado
+                            </button>
+                            <button
+                              type="button"
+                              disabled={resolvingBusy}
+                              onClick={() => handleResolveReview(item.id, 'DESCARTAR')}
+                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-red-300 text-red-600 font-semibold"
+                            >
+                              <Trash2 className="w-3 h-3" />
+                              Descartar
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    ))
+                  ))}
+
                 {detailTab === 'nao_cadastrados' &&
                   detail.unregisteredScans.map((s) => (
                     <div key={s.id} className="py-2 flex items-center justify-between gap-2">
-                      <span className="font-mono font-semibold text-blue-700">{s.rg}</span>
+                      <span className="font-mono font-semibold text-blue-700 dark:text-blue-400">{s.rg}</span>
                       <span className="text-slate-500">
                         Lido por {s.scanned_by} ({s.read_method}) em {new Date(s.scanned_at).toLocaleString('pt-BR')}
                       </span>
                     </div>
+                  ))}
+
+                {detailTab === 'duplicidades' &&
+                  (duplicateLogs.length === 0 ? (
+                    <div className="py-8 text-center text-slate-500">
+                      Nenhuma tentativa de leitura duplicada registrada nesta sessão.
+                    </div>
+                  ) : (
+                    duplicateLogs.map((d) => (
+                      <div key={d.id} className="py-2.5 flex flex-wrap items-center justify-between gap-2">
+                        <div>
+                          <span className="font-mono font-bold text-rose-600 dark:text-rose-400">
+                            RG {d.rg}
+                          </span>{' '}
+                          <span className="text-slate-600 dark:text-slate-300">
+                            · 1ª leitura: {d.first_scanned_by} ({new Date(d.first_scanned_at).toLocaleString('pt-BR')})
+                            · Nova tentativa: {d.attempted_by} ({new Date(d.attempted_at).toLocaleString('pt-BR')})
+                          </span>
+                          {d.override_reason && (
+                            <div className="text-[11px] text-emerald-700 dark:text-emerald-400">
+                              Autorizado: {d.override_reason}
+                            </div>
+                          )}
+                        </div>
+                        <span
+                          className={`px-2 py-0.5 rounded text-[11px] font-bold ${
+                            d.was_overridden
+                              ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300'
+                              : 'bg-rose-100 text-rose-800 dark:bg-rose-950/60 dark:text-rose-300'
+                          }`}
+                        >
+                          {d.was_overridden ? 'LIBERADO' : 'BLOQUEADO'}
+                        </span>
+                      </div>
+                    ))
                   ))}
               </div>
             </>
@@ -725,6 +1201,7 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
         </div>
       </div>
 
+      {/* Create Inventory Modal */}
       {createOpen && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4">
           <form
@@ -804,6 +1281,185 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
               </button>
             </div>
           </form>
+        </div>
+      )}
+
+      {/* HTTP 404 Not Found Prompt */}
+      {notFoundPrompt && (
+        <div className="fixed inset-0 z-[70] flex items-center justify-center bg-slate-950/60 backdrop-blur-sm p-4">
+          <div className="w-full max-w-lg bg-white dark:bg-slate-900 rounded-2xl border border-amber-300 dark:border-amber-800 shadow-2xl overflow-hidden">
+            <div className="px-5 py-3.5 bg-amber-600 text-white flex items-center justify-between">
+              <div className="flex items-center gap-2 font-bold text-sm">
+                <AlertTriangle className="w-4 h-4" />
+                RG Não Encontrado no Estoque
+              </div>
+              <button type="button" onClick={() => setNotFoundPrompt(null)}>
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="p-5 space-y-4 text-xs">
+              <div className="p-3 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-900 text-amber-900 dark:text-amber-200">
+                Código lido: <strong className="font-mono text-sm">{notFoundPrompt.scannedCode}</strong>
+                <div className="mt-1 opacity-90">{notFoundPrompt.error}</div>
+              </div>
+
+              {notFoundPrompt.closestMatches.length > 0 && (
+                <div className="space-y-2">
+                  <div className="font-bold text-slate-700 dark:text-slate-200">
+                    Equipamentos com numeração parecida (clique para usar):
+                  </div>
+                  <div className="space-y-1.5 max-h-40 overflow-y-auto">
+                    {notFoundPrompt.closestMatches.map((m) => (
+                      <button
+                        key={m.rg}
+                        type="button"
+                        onClick={() => handleQuickScan(m.rg, notFoundPrompt.readMethod)}
+                        className="w-full text-left p-2.5 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-blue-50 dark:hover:bg-blue-950/30 flex items-center justify-between gap-2"
+                      >
+                        <div>
+                          <span className="font-mono font-bold text-blue-700 dark:text-blue-400">
+                            {m.rg}
+                          </span>{' '}
+                          · {m.cdd} · {m.logomarca} {m.modelo}
+                        </div>
+                        <span className="text-[11px] font-semibold text-blue-600">Selecionar</span>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              <div>
+                <label className="block font-semibold text-slate-600 dark:text-slate-300 mb-1">
+                  Observação opcional (localização / motivo)
+                </label>
+                <input
+                  type="text"
+                  value={notFoundPrompt.notes}
+                  onChange={(e) =>
+                    setNotFoundPrompt((prev) => (prev ? { ...prev, notes: e.target.value } : null))
+                  }
+                  placeholder="Ex: Etiqueta avariada, encontrado no corredor B..."
+                  className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800"
+                />
+              </div>
+
+              <div className="flex flex-wrap items-center justify-end gap-2 pt-2 border-t border-slate-200 dark:border-slate-800">
+                <button
+                  type="button"
+                  onClick={() => setNotFoundPrompt(null)}
+                  className="px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 font-semibold"
+                >
+                  Descartar
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    handleQuickScan(notFoundPrompt.scannedCode, notFoundPrompt.readMethod, {
+                      reviewOnly: true,
+                      notes: notFoundPrompt.notes,
+                    })
+                  }
+                  className="px-3 py-2 rounded-lg bg-purple-600 hover:bg-purple-700 text-white font-semibold"
+                >
+                  Enviar p/ Conferir
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    handleQuickScan(notFoundPrompt.scannedCode, notFoundPrompt.readMethod, {
+                      allowUnregistered: true,
+                      notes: notFoundPrompt.notes,
+                    })
+                  }
+                  className="px-3 py-2 rounded-lg bg-amber-600 hover:bg-amber-700 text-white font-semibold"
+                >
+                  Confirmar Não Cadastrado
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* HTTP 409 Duplicate Warning & Admin/Supervisor Override Modal */}
+      {duplicatePrompt && (
+        <div className="fixed inset-0 z-[70] flex items-center justify-center bg-slate-950/60 backdrop-blur-sm p-4">
+          <div className="w-full max-w-md bg-white dark:bg-slate-900 rounded-2xl border border-rose-300 dark:border-rose-800 shadow-2xl overflow-hidden">
+            <div className="px-5 py-3.5 bg-rose-600 text-white flex items-center justify-between">
+              <div className="flex items-center gap-2 font-bold text-sm">
+                <ShieldAlert className="w-4 h-4" />
+                Leitura Duplicada Bloqueada
+              </div>
+              <button type="button" onClick={() => setDuplicatePrompt(null)}>
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="p-5 space-y-4 text-xs">
+              <div className="p-3 rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-900 text-rose-900 dark:text-rose-200 space-y-1">
+                <div className="font-mono font-bold text-sm">RG {duplicatePrompt.rg}</div>
+                <div>{duplicatePrompt.error}</div>
+                {duplicatePrompt.existingScan && (
+                  <div className="text-[11px] opacity-90 pt-1">
+                    1ª leitura por <strong>{duplicatePrompt.existingScan.scanned_by}</strong> em{' '}
+                    {new Date(duplicatePrompt.existingScan.scanned_at).toLocaleString('pt-BR')} (
+                    {duplicatePrompt.existingScan.read_method})
+                  </div>
+                )}
+              </div>
+
+              {duplicatePrompt.canOverride ? (
+                <div className="space-y-2">
+                  <label className="block font-bold text-slate-700 dark:text-slate-200">
+                    Autorização de Supervisor / Administrador (Justificativa obrigatória)
+                  </label>
+                  <input
+                    type="text"
+                    value={duplicatePrompt.overrideReason}
+                    onChange={(e) =>
+                      setDuplicatePrompt((prev) =>
+                        prev ? { ...prev, overrideReason: e.target.value } : null
+                      )
+                    }
+                    placeholder="Ex: Releitura para confirmar mudança de CDD..."
+                    className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800"
+                  />
+                  <div className="flex justify-end gap-2 pt-2">
+                    <button
+                      type="button"
+                      onClick={() => setDuplicatePrompt(null)}
+                      className="px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 font-semibold"
+                    >
+                      Manter Bloqueio
+                    </button>
+                    <button
+                      type="button"
+                      disabled={!duplicatePrompt.overrideReason.trim()}
+                      onClick={() =>
+                        handleQuickScan(duplicatePrompt.rg, duplicatePrompt.readMethod, {
+                          overrideDuplicate: true,
+                          overrideReason: duplicatePrompt.overrideReason.trim(),
+                        })
+                      }
+                      className="px-3.5 py-2 rounded-lg bg-rose-600 hover:bg-rose-700 text-white font-semibold disabled:opacity-50"
+                    >
+                      Autorizar Releitura
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <div className="flex justify-end">
+                  <button
+                    type="button"
+                    onClick={() => setDuplicatePrompt(null)}
+                    className="px-4 py-2 rounded-lg bg-slate-800 text-white font-semibold"
+                  >
+                    Entendido
+                  </button>
+                </div>
+              )}
+            </div>
+          </div>
         </div>
       )}
     </div>

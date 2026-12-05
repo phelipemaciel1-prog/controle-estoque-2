@@ -63,6 +63,8 @@ interface OrderModalProps {
   onOpenRgHistory?: (rg: string, currentOrderId?: string) => void;
   onOpenQrLabel?: (order: ServiceOrder) => void;
   onOpenWhatsApp?: (order: ServiceOrder) => void;
+  canEdit?: boolean;
+  canConclude?: boolean;
 }
 
 function mergeOptions(list: string[], currentValue?: string): string[] {
@@ -86,6 +88,8 @@ export const OrderModal: React.FC<OrderModalProps> = ({
   onOpenRgHistory,
   onOpenQrLabel,
   onOpenWhatsApp,
+  canEdit = true,
+  canConclude = true,
 }) => {
   const createEmptyOrder = (): ServiceOrder => ({
     id: `os-${Date.now()}`,
@@ -389,30 +393,36 @@ export const OrderModal: React.FC<OrderModalProps> = ({
   };
 
   const handleAttachFile = async (slot: AttachmentSlotKey, file: File | undefined) => {
-    if (!file) return;
+    if (!file || !canEdit) return;
     setUploadingSlot(slot);
     setErrorMsg('');
     setAttachNotice('');
     try {
-      const fileName = buildAttachmentFileName(formData, slot, file.name);
-      await saveAttachmentFile(formData.id, slot, fileName, file);
+      const initialFileName = buildAttachmentFileName(formData, slot, file.name);
+      const saveRes = await saveAttachmentFile(formData.id, slot, initialFileName, file, formData.rg);
       const newMeta: OrderAttachmentMeta = {
         slot,
-        fileName,
+        fileName: saveRes.fileName,
         originalName: file.name,
-        mimeType: file.type || 'application/octet-stream',
-        size: file.size,
+        mimeType: saveRes.mimeType || 'application/octet-stream',
+        size: saveRes.size,
         uploadedAt: new Date().toISOString(),
       };
       setFormData(prev => {
         const filtered = (prev.anexos || []).filter(a => a.slot !== slot);
         return { ...prev, anexos: [...filtered, newMeta] };
       });
-      setAttachNotice(
-        linkedFolderName
-          ? `Arquivo "${fileName}" anexado e salvo também na pasta "${linkedFolderName}"!`
-          : `Arquivo "${fileName}" anexado com sucesso!`
-      );
+      if (!saveRes.serverSynced) {
+        setErrorMsg(
+          `Anexo salvo localmente, porém não foi possível sincronizar no servidor LAN: ${saveRes.serverError || 'verifique a conexão com o servidor.'}`
+        );
+      } else {
+        setAttachNotice(
+          linkedFolderName
+            ? `Arquivo "${saveRes.fileName}" anexado, sincronizado no servidor e salvo na pasta "${linkedFolderName}"!`
+            : `Arquivo "${saveRes.fileName}" anexado e sincronizado no servidor com sucesso!`
+        );
+      }
     } catch (err) {
       console.error(err);
       setErrorMsg('Erro ao salvar o anexo no armazenamento local.');
@@ -494,13 +504,13 @@ export const OrderModal: React.FC<OrderModalProps> = ({
       onPaste={handleModalPaste}
       className="fixed inset-0 bg-slate-900/60 backdrop-blur-sm z-50 flex items-center justify-center p-2 sm:p-4 overflow-y-auto"
     >
-      <div className="bg-white rounded-2xl shadow-2xl w-full max-w-5xl max-h-[94vh] flex flex-col overflow-hidden">
+      <div className="bg-white dark:bg-slate-900 dark:border dark:border-slate-800 rounded-2xl shadow-2xl w-full max-w-5xl max-h-[94vh] flex flex-col overflow-hidden">
         {/* Header */}
-        <div className="bg-[#17324f] text-white px-5 sm:px-6 py-4 flex items-center justify-between gap-2">
+        <div style={{ backgroundColor: 'var(--tec-primary)' }} className="text-white px-5 sm:px-6 py-4 flex items-center justify-between gap-2">
           <div className="min-w-0">
             <div className="flex flex-wrap items-center gap-2">
               <h3 className="text-lg font-bold">
-                {initialOrder ? 'Editar Ordem de Serviço' : 'Nova Ordem de Serviço'}
+                {!canEdit ? 'Visualizar Ordem de Serviço' : initialOrder ? 'Editar Ordem de Serviço' : 'Nova Ordem de Serviço'}
               </h3>
               {features.slaTracking && initialOrder && (() => {
                 const days = getOrderOpenDays(
@@ -516,7 +526,9 @@ export const OrderModal: React.FC<OrderModalProps> = ({
               })()}
             </div>
             <p className="text-xs text-amber-300 truncate">
-              {initialOrder
+              {!canEdit
+                ? 'Modo somente visualização — seu perfil não permite editar OS'
+                : initialOrder
                 ? 'Edite os dados, peças e anexos da OS'
                 : 'Campos limpos para preenchimento — bloqueio de OS duplicada ativo'}
             </p>
@@ -555,16 +567,16 @@ export const OrderModal: React.FC<OrderModalProps> = ({
         </div>
 
         {/* Form Body */}
-        <form onSubmit={handleSubmit} className="p-4 sm:p-6 overflow-y-auto space-y-5 flex-1 text-slate-700">
+        <form onSubmit={handleSubmit} className="p-4 sm:p-6 overflow-y-auto space-y-5 flex-1 text-slate-700 dark:text-slate-200">
           {errorMsg && (
-            <div className="bg-rose-50 border border-rose-300 text-rose-800 px-4 py-3 rounded-xl text-xs sm:text-sm font-bold flex items-center space-x-2">
+            <div className="bg-rose-50 dark:bg-rose-950/40 border border-rose-300 dark:border-rose-800 text-rose-800 dark:text-rose-200 px-4 py-3 rounded-xl text-xs sm:text-sm font-bold flex items-center space-x-2">
               <AlertCircle className="w-5 h-5 text-rose-600 shrink-0" />
               <span>{errorMsg}</span>
             </div>
           )}
 
           {willMoveToCompleted && (
-            <div className="bg-emerald-50 border border-emerald-200 text-emerald-800 px-4 py-2.5 rounded-xl text-xs font-semibold flex items-center space-x-2">
+            <div className="bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 text-emerald-800 dark:text-emerald-200 px-4 py-2.5 rounded-xl text-xs font-semibold flex items-center space-x-2">
               <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
               <span>
                 Esta OS está marcada como concluída ({formData.statusOS} / {formData.situacaoAtual}) e ficará na aba{' '}
@@ -575,34 +587,35 @@ export const OrderModal: React.FC<OrderModalProps> = ({
 
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
             <div>
-              <label className="block text-xs font-bold text-slate-600 uppercase mb-1">
+              <label className="block text-xs font-bold text-slate-600 dark:text-slate-400 uppercase mb-1">
                 Data Avaliação (DD/MM/AAAA)
               </label>
               <DateInput
                 value={formData.dataAvaliacao}
-                onChange={val => setFormData({ ...formData, dataAvaliacao: val })}
+                onChange={val => canEdit && setFormData({ ...formData, dataAvaliacao: val })}
                 placeholder="DD/MM/AAAA"
               />
             </div>
 
             <div>
-              <label className="block text-xs font-bold text-emerald-700 uppercase mb-1">
+              <label className="block text-xs font-bold text-emerald-700 dark:text-emerald-400 uppercase mb-1">
                 Data Finalização (DD/MM/AAAA)
               </label>
               <DateInput
                 value={formData.dataFinalizacao || ''}
-                onChange={val => setFormData({ ...formData, dataFinalizacao: val })}
+                onChange={val => canEdit && setFormData({ ...formData, dataFinalizacao: val })}
                 placeholder="DD/MM/AAAA"
-                className="w-full bg-emerald-50/40 border border-emerald-200 rounded-xl px-3 py-2 pr-9 text-sm font-medium text-slate-800 focus:outline-none focus:border-emerald-500"
+                className="w-full bg-emerald-50/40 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-800 rounded-xl px-3 py-2 pr-9 text-sm font-medium text-slate-800 dark:text-slate-100 focus:outline-none focus:border-emerald-500"
               />
             </div>
 
             <div>
-              <label className="block text-xs font-bold text-slate-600 uppercase mb-1">CDD</label>
+              <label className="block text-xs font-bold text-slate-600 dark:text-slate-400 uppercase mb-1">CDD</label>
               <select
+                disabled={!canEdit}
                 value={formData.cdd}
                 onChange={e => setFormData({ ...formData, cdd: e.target.value })}
-                className="w-full bg-slate-50 border border-slate-200 rounded-xl px-3 py-2 text-sm font-medium text-slate-800 focus:outline-none focus:border-amber-500"
+                className="w-full bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl px-3 py-2 text-sm font-medium text-slate-800 dark:text-slate-100 focus:outline-none focus:border-amber-500 disabled:opacity-70"
               >
                 <option value="">Selecione o CDD...</option>
                 {cddOptions.map((c, idx) => (
@@ -612,41 +625,44 @@ export const OrderModal: React.FC<OrderModalProps> = ({
             </div>
 
             <div>
-              <label className="block text-xs font-bold text-amber-700 uppercase mb-1">OS Orçamento *</label>
+              <label className="block text-xs font-bold text-amber-700 dark:text-amber-400 uppercase mb-1">OS Orçamento *</label>
               <input
                 type="text"
+                disabled={!canEdit}
                 value={formData.osOrcamento}
                 onChange={e => {
                   setFormData({ ...formData, osOrcamento: e.target.value });
                   if (errorMsg) setErrorMsg('');
                 }}
-                className="w-full bg-amber-50/50 border border-amber-300 rounded-xl px-3 py-2 text-sm font-bold text-slate-900 focus:outline-none focus:border-amber-500"
+                className="w-full bg-amber-50/50 dark:bg-amber-950/30 border border-amber-300 dark:border-amber-700 rounded-xl px-3 py-2 text-sm font-bold text-slate-900 dark:text-amber-100 focus:outline-none focus:border-amber-500 disabled:opacity-70"
                 placeholder="Ex: 13831147"
                 required
               />
             </div>
 
             <div>
-              <label className="block text-xs font-bold text-indigo-700 uppercase mb-1">OS Reprocesso</label>
+              <label className="block text-xs font-bold text-indigo-700 dark:text-indigo-400 uppercase mb-1">OS Reprocesso</label>
               <input
                 type="text"
+                disabled={!canEdit}
                 value={formData.osReprocesso}
                 onChange={e => {
                   setFormData({ ...formData, osReprocesso: e.target.value });
                   if (errorMsg) setErrorMsg('');
                 }}
-                className="w-full bg-indigo-50/50 border border-indigo-200 rounded-xl px-3 py-2 text-sm font-bold text-slate-900 focus:outline-none focus:border-indigo-500"
+                className="w-full bg-indigo-50/50 dark:bg-indigo-950/30 border border-indigo-200 dark:border-indigo-800 rounded-xl px-3 py-2 text-sm font-bold text-slate-900 dark:text-indigo-100 focus:outline-none focus:border-indigo-500 disabled:opacity-70"
                 placeholder="Ex: 14163926"
               />
             </div>
 
             <div>
-              <label className="block text-xs font-bold text-slate-600 uppercase mb-1">RG (Equipamento) *</label>
+              <label className="block text-xs font-bold text-slate-600 dark:text-slate-400 uppercase mb-1">RG (Equipamento) *</label>
               <input
                 type="text"
+                disabled={!canEdit}
                 value={formData.rg}
                 onChange={e => setFormData({ ...formData, rg: e.target.value })}
-                className="w-full bg-slate-50 border border-slate-200 rounded-xl px-3 py-2 text-sm font-medium text-slate-800 focus:outline-none focus:border-amber-500"
+                className="w-full bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl px-3 py-2 text-sm font-medium text-slate-800 dark:text-slate-100 focus:outline-none focus:border-amber-500 disabled:opacity-70"
                 placeholder="Ex: 2210207360091-4"
                 required
               />
@@ -654,8 +670,8 @@ export const OrderModal: React.FC<OrderModalProps> = ({
                 <div
                   className={`mt-1.5 px-2.5 py-1.5 rounded-lg border text-[11px] font-bold flex items-center justify-between gap-2 ${
                     rgHistoryInfo.warrantyDaysAgo !== null
-                      ? 'bg-amber-50 border-amber-300 text-amber-900'
-                      : 'bg-indigo-50 border-indigo-200 text-indigo-800'
+                      ? 'bg-amber-50 dark:bg-amber-950/40 border-amber-300 dark:border-amber-700 text-amber-900 dark:text-amber-200'
+                      : 'bg-indigo-50 dark:bg-indigo-950/40 border-indigo-200 dark:border-indigo-800 text-indigo-800 dark:text-indigo-200'
                   }`}
                 >
                   <span className="flex items-center space-x-1 min-w-0">
@@ -684,11 +700,12 @@ export const OrderModal: React.FC<OrderModalProps> = ({
             </div>
 
             <div>
-              <label className="block text-xs font-bold text-slate-600 uppercase mb-1">Logo</label>
+              <label className="block text-xs font-bold text-slate-600 dark:text-slate-400 uppercase mb-1">Logo</label>
               <select
+                disabled={!canEdit}
                 value={formData.marca}
                 onChange={e => setFormData({ ...formData, marca: e.target.value })}
-                className="w-full bg-slate-50 border border-slate-200 rounded-xl px-3 py-2 text-sm font-medium text-slate-800 focus:outline-none focus:border-amber-500"
+                className="w-full bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl px-3 py-2 text-sm font-medium text-slate-800 dark:text-slate-100 focus:outline-none focus:border-amber-500 disabled:opacity-70"
               >
                 <option value="">Selecione a logo...</option>
                 {marcaOptions.map((m, idx) => (
@@ -698,13 +715,14 @@ export const OrderModal: React.FC<OrderModalProps> = ({
             </div>
 
             <div>
-              <label className="block text-xs font-bold text-slate-600 uppercase mb-1">Modelo</label>
+              <label className="block text-xs font-bold text-slate-600 dark:text-slate-400 uppercase mb-1">Modelo</label>
               <input
                 type="text"
+                disabled={!canEdit}
                 list="modelos-sugestoes"
                 value={formData.modelo}
                 onChange={e => setFormData({ ...formData, modelo: e.target.value })}
-                className="w-full bg-slate-50 border border-slate-200 rounded-xl px-3 py-2 text-sm font-medium text-slate-800 focus:outline-none focus:border-amber-500"
+                className="w-full bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl px-3 py-2 text-sm font-medium text-slate-800 dark:text-slate-100 focus:outline-none focus:border-amber-500 disabled:opacity-70"
                 placeholder="Ex: VN28RCD064"
               />
               <datalist id="modelos-sugestoes">
@@ -715,11 +733,12 @@ export const OrderModal: React.FC<OrderModalProps> = ({
             </div>
 
             <div>
-              <label className="block text-xs font-bold text-slate-600 uppercase mb-1">Parecer Técnico</label>
+              <label className="block text-xs font-bold text-slate-600 dark:text-slate-400 uppercase mb-1">Parecer Técnico</label>
               <select
+                disabled={!canEdit}
                 value={formData.parecerTecnico}
                 onChange={e => setFormData({ ...formData, parecerTecnico: e.target.value })}
-                className="w-full bg-slate-50 border border-slate-200 rounded-xl px-3 py-2 text-sm font-medium text-slate-800 focus:outline-none focus:border-amber-500"
+                className="w-full bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl px-3 py-2 text-sm font-medium text-slate-800 dark:text-slate-100 focus:outline-none focus:border-amber-500 disabled:opacity-70"
               >
                 <option value="">Selecione o parecer...</option>
                 {parecerOptions.map((p, idx) => (
@@ -729,11 +748,12 @@ export const OrderModal: React.FC<OrderModalProps> = ({
             </div>
 
             <div>
-              <label className="block text-xs font-bold text-slate-600 uppercase mb-1">Status Checklist</label>
+              <label className="block text-xs font-bold text-slate-600 dark:text-slate-400 uppercase mb-1">Status Checklist</label>
               <select
+                disabled={!canEdit}
                 value={formData.statusChecklist}
                 onChange={e => setFormData({ ...formData, statusChecklist: e.target.value })}
-                className="w-full bg-slate-50 border border-slate-200 rounded-xl px-3 py-2 text-sm font-medium text-slate-800 focus:outline-none focus:border-amber-500"
+                className="w-full bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl px-3 py-2 text-sm font-medium text-slate-800 dark:text-slate-100 focus:outline-none focus:border-amber-500 disabled:opacity-70"
               >
                 <option value="">Selecione o checklist...</option>
                 {checklistOptions.map((sc, idx) => (
@@ -743,11 +763,12 @@ export const OrderModal: React.FC<OrderModalProps> = ({
             </div>
 
             <div>
-              <label className="block text-xs font-bold text-slate-600 uppercase mb-1">Status da OS</label>
+              <label className="block text-xs font-bold text-slate-600 dark:text-slate-400 uppercase mb-1">Status da OS</label>
               <select
+                disabled={!canEdit}
                 value={formData.statusOS}
                 onChange={e => handleStatusOSChange(e.target.value)}
-                className="w-full bg-slate-50 border border-slate-200 rounded-xl px-3 py-2 text-sm font-medium text-slate-800 focus:outline-none focus:border-amber-500"
+                className="w-full bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl px-3 py-2 text-sm font-medium text-slate-800 dark:text-slate-100 focus:outline-none focus:border-amber-500 disabled:opacity-70"
               >
                 <option value="">Selecione o status da OS...</option>
                 {statusOSOptions.map((s, idx) => (
@@ -757,11 +778,12 @@ export const OrderModal: React.FC<OrderModalProps> = ({
             </div>
 
             <div>
-              <label className="block text-xs font-bold text-slate-600 uppercase mb-1">Situação Atual</label>
+              <label className="block text-xs font-bold text-slate-600 dark:text-slate-400 uppercase mb-1">Situação Atual</label>
               <select
+                disabled={!canEdit}
                 value={formData.situacaoAtual}
                 onChange={e => handleSituacaoChange(e.target.value)}
-                className="w-full bg-slate-50 border border-slate-200 rounded-xl px-3 py-2 text-sm font-medium text-slate-800 focus:outline-none focus:border-amber-500"
+                className="w-full bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl px-3 py-2 text-sm font-medium text-slate-800 dark:text-slate-100 focus:outline-none focus:border-amber-500 disabled:opacity-70"
               >
                 <option value="">Selecione a situação...</option>
                 {situacaoOptions.map((sit, idx) => (
@@ -772,13 +794,14 @@ export const OrderModal: React.FC<OrderModalProps> = ({
 
             {features.technicianAndTimeline && (
               <div>
-                <label className="block text-xs font-bold text-indigo-700 uppercase mb-1">
+                <label className="block text-xs font-bold text-indigo-700 dark:text-indigo-400 uppercase mb-1">
                   Técnico Responsável
                 </label>
                 <select
+                  disabled={!canEdit}
                   value={formData.tecnicoResponsavel || ''}
                   onChange={e => setFormData({ ...formData, tecnicoResponsavel: e.target.value })}
-                  className="w-full bg-indigo-50/40 border border-indigo-200 rounded-xl px-3 py-2 text-sm font-medium text-slate-800 focus:outline-none focus:border-indigo-500"
+                  className="w-full bg-indigo-50/40 dark:bg-indigo-950/30 border border-indigo-200 dark:border-indigo-800 rounded-xl px-3 py-2 text-sm font-medium text-slate-800 dark:text-slate-100 focus:outline-none focus:border-indigo-500 disabled:opacity-70"
                 >
                   <option value="">Sem técnico atribuído...</option>
                   {technicianOptions.map((tech, idx) => (
@@ -790,17 +813,17 @@ export const OrderModal: React.FC<OrderModalProps> = ({
           </div>
 
           {/* 7 Optional Attachments Section */}
-          <div className="border border-slate-200 rounded-2xl p-4 bg-slate-50/70 space-y-3">
+          <div className="border border-slate-200 dark:border-slate-800 rounded-2xl p-4 bg-slate-50/70 dark:bg-slate-800/40 space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div>
-                <h4 className="text-sm font-bold text-slate-800 uppercase flex items-center space-x-1.5">
-                  <Paperclip className="w-4 h-4 text-indigo-600" />
+                <h4 className="text-sm font-bold text-slate-800 dark:text-slate-100 uppercase flex items-center space-x-1.5">
+                  <Paperclip className="w-4 h-4 text-indigo-600 dark:text-indigo-400" />
                   <span>Anexos da OS (7 Slots — Arrastar, Colar do Zap ou Procurar na Pasta)</span>
                 </h4>
-                <p className="text-xs text-slate-500">
+                <p className="text-xs text-slate-500 dark:text-slate-400">
                   Salvos com o número da OS (ex: <code>{(formData.osOrcamento || 'OS')}_EQUIP.jpg</code>)
                   {linkedFolderName ? (
-                    <span className="ml-1 text-emerald-700 font-bold">
+                    <span className="ml-1 text-emerald-700 dark:text-emerald-400 font-bold">
                       • Sincronizando com a pasta "{linkedFolderName}"
                     </span>
                   ) : null}
@@ -811,25 +834,25 @@ export const OrderModal: React.FC<OrderModalProps> = ({
                   <button
                     type="button"
                     onClick={onOpenFolderManager}
-                    className="bg-white border border-slate-200 hover:bg-slate-100 text-slate-700 font-bold text-xs px-2.5 py-1.5 rounded-lg flex items-center space-x-1 transition"
+                    className="bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 font-bold text-xs px-2.5 py-1.5 rounded-lg flex items-center space-x-1 transition"
                   >
                     <FolderOpen className="w-3.5 h-3.5 text-amber-600" />
                     <span>{linkedFolderName ? `Pasta: ${linkedFolderName}` : 'Vincular / Abrir Pasta'}</span>
                   </button>
                 )}
-                <span className="bg-indigo-100 text-indigo-800 font-bold text-xs px-2.5 py-1 rounded-lg">
+                <span className="bg-indigo-100 dark:bg-indigo-950/60 text-indigo-800 dark:text-indigo-300 font-bold text-xs px-2.5 py-1 rounded-lg">
                   {(formData.anexos || []).length} / 7 anexados
                 </span>
               </div>
             </div>
 
             {attachNotice && (
-              <div className="bg-emerald-50 border border-emerald-200 text-emerald-800 px-3 py-2 rounded-xl text-xs font-bold flex items-center justify-between gap-2">
+              <div className="bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 text-emerald-800 dark:text-emerald-200 px-3 py-2 rounded-xl text-xs font-bold flex items-center justify-between gap-2">
                 <span>{attachNotice}</span>
                 <button
                   type="button"
                   onClick={() => setAttachNotice('')}
-                  className="text-emerald-700 hover:text-emerald-900"
+                  className="text-emerald-700 dark:text-emerald-300 hover:text-emerald-900"
                 >
                   <X className="w-3.5 h-3.5" />
                 </button>
@@ -837,40 +860,42 @@ export const OrderModal: React.FC<OrderModalProps> = ({
             )}
 
             {/* Quick Drop / Paste Banner */}
-            <div
-              onDragOver={e => {
-                e.preventDefault();
-                setDragOverSlot('ZONE');
-              }}
-              onDragLeave={() => setDragOverSlot(null)}
-              onDrop={e => handleDropOnSlot(e)}
-              className={`rounded-xl border-2 border-dashed px-4 py-3 transition flex flex-col sm:flex-row sm:items-center justify-between gap-2 ${
-                dragOverSlot === 'ZONE'
-                  ? 'border-amber-500 bg-amber-50'
-                  : 'border-indigo-200 bg-indigo-50/40'
-              }`}
-            >
-              <div className="text-xs text-slate-700">
-                <strong className="text-indigo-900">Arraste uma imagem/PDF aqui</strong> (da pasta do PC ou do navegador) ou copie uma foto do WhatsApp Web e aperte{' '}
-                <kbd className="px-1.5 py-0.5 bg-white border border-slate-300 rounded text-[11px] font-bold">
-                  Ctrl+V
-                </kbd>
+            {canEdit && (
+              <div
+                onDragOver={e => {
+                  e.preventDefault();
+                  setDragOverSlot('ZONE');
+                }}
+                onDragLeave={() => setDragOverSlot(null)}
+                onDrop={e => handleDropOnSlot(e)}
+                className={`rounded-xl border-2 border-dashed px-4 py-3 transition flex flex-col sm:flex-row sm:items-center justify-between gap-2 ${
+                  dragOverSlot === 'ZONE'
+                    ? 'border-amber-500 bg-amber-50 dark:bg-amber-950/30'
+                    : 'border-indigo-200 dark:border-indigo-800 bg-indigo-50/40 dark:bg-indigo-950/20'
+                }`}
+              >
+                <div className="text-xs text-slate-700 dark:text-slate-300">
+                  <strong className="text-indigo-900 dark:text-indigo-300">Arraste uma imagem/PDF aqui</strong> (da pasta do PC ou do navegador) ou copie uma foto do WhatsApp Web e aperte{' '}
+                  <kbd className="px-1.5 py-0.5 bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-600 rounded text-[11px] font-bold">
+                    Ctrl+V
+                  </kbd>
+                </div>
+                <div className="flex items-center space-x-1.5 text-xs shrink-0">
+                  <span className="font-semibold text-slate-500 dark:text-slate-400">Destino Ctrl+V:</span>
+                  <select
+                    value={targetPasteSlot}
+                    onChange={e => setTargetPasteSlot(e.target.value as AttachmentSlotKey)}
+                    className="bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg px-2 py-1 text-xs font-bold text-slate-800 dark:text-slate-100 focus:outline-none"
+                  >
+                    {ATTACHMENT_SLOTS.map(s => (
+                      <option key={s.key} value={s.key}>
+                        {s.suffix}
+                      </option>
+                    ))}
+                  </select>
+                </div>
               </div>
-              <div className="flex items-center space-x-1.5 text-xs shrink-0">
-                <span className="font-semibold text-slate-500">Destino Ctrl+V:</span>
-                <select
-                  value={targetPasteSlot}
-                  onChange={e => setTargetPasteSlot(e.target.value as AttachmentSlotKey)}
-                  className="bg-white border border-slate-200 rounded-lg px-2 py-1 text-xs font-bold text-slate-800 focus:outline-none"
-                >
-                  {ATTACHMENT_SLOTS.map(s => (
-                    <option key={s.key} value={s.key}>
-                      {s.suffix}
-                    </option>
-                  ))}
-                </select>
-              </div>
-            </div>
+            )}
 
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
               {ATTACHMENT_SLOTS.map(slotDef => {
@@ -882,6 +907,7 @@ export const OrderModal: React.FC<OrderModalProps> = ({
                   <div
                     key={slotDef.key}
                     onDragOver={e => {
+                      if (!canEdit) return;
                       e.preventDefault();
                       e.stopPropagation();
                       setDragOverSlot(slotDef.key);
@@ -890,32 +916,32 @@ export const OrderModal: React.FC<OrderModalProps> = ({
                       e.stopPropagation();
                       setDragOverSlot(null);
                     }}
-                    onDrop={e => handleDropOnSlot(e, slotDef.key)}
+                    onDrop={e => canEdit && handleDropOnSlot(e, slotDef.key)}
                     onClick={() => setTargetPasteSlot(slotDef.key)}
                     className={`rounded-xl border p-3 flex flex-col justify-between gap-2 transition ${
                       isDraggingHere
-                        ? 'bg-amber-50 border-amber-500 ring-2 ring-amber-400'
+                        ? 'bg-amber-50 dark:bg-amber-950/30 border-amber-500 ring-2 ring-amber-400'
                         : existing
-                        ? 'bg-white border-indigo-300 shadow-sm'
+                        ? 'bg-white dark:bg-slate-900 border-indigo-300 dark:border-indigo-700 shadow-sm'
                         : targetPasteSlot === slotDef.key
-                        ? 'bg-white border-indigo-200'
-                        : 'bg-white/60 border-slate-200'
+                        ? 'bg-white dark:bg-slate-900 border-indigo-200 dark:border-indigo-800'
+                        : 'bg-white/60 dark:bg-slate-900/60 border-slate-200 dark:border-slate-700'
                     }`}
                   >
                     <div>
                       <div className="flex items-center justify-between gap-1">
-                        <span className="block text-[11px] font-bold text-slate-500 uppercase">
+                        <span className="block text-[11px] font-bold text-slate-500 dark:text-slate-400 uppercase">
                           {slotDef.label}
                         </span>
-                        {targetPasteSlot === slotDef.key && !existing && (
-                          <span className="text-[9px] font-extrabold bg-indigo-100 text-indigo-700 px-1.5 py-0.5 rounded">
+                        {canEdit && targetPasteSlot === slotDef.key && !existing && (
+                          <span className="text-[9px] font-extrabold bg-indigo-100 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 px-1.5 py-0.5 rounded">
                             Ctrl+V
                           </span>
                         )}
                       </div>
                       {existing ? (
                         <p
-                          className="text-xs font-bold text-indigo-700 truncate mt-1"
+                          className="text-xs font-bold text-indigo-700 dark:text-indigo-300 truncate mt-1"
                           title={existing.fileName}
                         >
                           {existing.fileName}
@@ -930,47 +956,51 @@ export const OrderModal: React.FC<OrderModalProps> = ({
                     </div>
 
                     <div className="flex flex-wrap items-center gap-1 pt-1">
-                      <label className="flex-1 min-w-[78px] text-center px-2 py-1.5 rounded-lg bg-slate-100 hover:bg-amber-500 hover:text-white text-slate-700 text-[11px] font-bold cursor-pointer transition flex items-center justify-center space-x-1">
-                        <Upload className="w-3 h-3" />
-                        <span>{isUploading ? 'Salvando...' : existing ? 'Trocar' : 'Procurar'}</span>
-                        <input
-                          type="file"
-                          accept="image/*,application/pdf,.pdf,.png,.jpg,.jpeg,.webp"
-                          className="hidden"
-                          onChange={e => {
-                            const f = e.target.files?.[0];
-                            handleAttachFile(slotDef.key, f);
-                            e.target.value = '';
-                          }}
-                        />
-                      </label>
+                      {canEdit && (
+                        <>
+                          <label className="flex-1 min-w-[78px] text-center px-2 py-1.5 rounded-lg bg-slate-100 dark:bg-slate-800 hover:bg-amber-500 hover:text-white text-slate-700 dark:text-slate-200 text-[11px] font-bold cursor-pointer transition flex items-center justify-center space-x-1">
+                            <Upload className="w-3 h-3" />
+                            <span>{isUploading ? 'Salvando...' : existing ? 'Trocar' : 'Procurar'}</span>
+                            <input
+                              type="file"
+                              accept="image/*,application/pdf,.pdf,.png,.jpg,.jpeg,.webp"
+                              className="hidden"
+                              onChange={e => {
+                                const f = e.target.files?.[0];
+                                handleAttachFile(slotDef.key, f);
+                                e.target.value = '';
+                              }}
+                            />
+                          </label>
 
-                      <button
-                        type="button"
-                        onClick={e => {
-                          e.stopPropagation();
-                          handlePasteButtonClick(slotDef.key);
-                        }}
-                        className="p-1.5 rounded-lg bg-slate-100 hover:bg-sky-600 hover:text-white text-slate-700 transition"
-                        title="Colar imagem copiada do WhatsApp / Print"
-                      >
-                        <ClipboardPaste className="w-3.5 h-3.5" />
-                      </button>
+                          <button
+                            type="button"
+                            onClick={e => {
+                              e.stopPropagation();
+                              handlePasteButtonClick(slotDef.key);
+                            }}
+                            className="p-1.5 rounded-lg bg-slate-100 dark:bg-slate-800 hover:bg-sky-600 hover:text-white text-slate-700 dark:text-slate-200 transition"
+                            title="Colar imagem copiada do WhatsApp / Print"
+                          >
+                            <ClipboardPaste className="w-3.5 h-3.5" />
+                          </button>
 
-                      {onOpenFolderForSlot && (
-                        <button
-                          type="button"
-                          onClick={e => {
-                            e.stopPropagation();
-                            onOpenFolderForSlot(slotDef.key, file => {
-                              handleAttachFile(slotDef.key, file);
-                            });
-                          }}
-                          className="p-1.5 rounded-lg bg-amber-50 hover:bg-amber-500 hover:text-white text-amber-700 transition"
-                          title="Procurar na Pasta de Anexos / Pasta do PC"
-                        >
-                          <FolderOpen className="w-3.5 h-3.5" />
-                        </button>
+                          {onOpenFolderForSlot && (
+                            <button
+                              type="button"
+                              onClick={e => {
+                                e.stopPropagation();
+                                onOpenFolderForSlot(slotDef.key, file => {
+                                  handleAttachFile(slotDef.key, file);
+                                });
+                              }}
+                              className="p-1.5 rounded-lg bg-amber-50 dark:bg-amber-950/40 hover:bg-amber-500 hover:text-white text-amber-700 dark:text-amber-300 transition"
+                              title="Procurar na Pasta de Anexos / Pasta do PC"
+                            >
+                              <FolderOpen className="w-3.5 h-3.5" />
+                            </button>
+                          )}
+                        </>
                       )}
 
                       {existing && (
@@ -981,7 +1011,7 @@ export const OrderModal: React.FC<OrderModalProps> = ({
                               e.stopPropagation();
                               onOpenAttachment(formData.id, existing);
                             }}
-                            className="p-1.5 rounded-lg bg-indigo-50 hover:bg-indigo-600 hover:text-white text-indigo-700 transition"
+                            className="p-1.5 rounded-lg bg-indigo-50 dark:bg-indigo-950/50 hover:bg-indigo-600 hover:text-white text-indigo-700 dark:text-indigo-300 transition"
                             title="Abrir no Programa"
                           >
                             <Eye className="w-3.5 h-3.5" />
@@ -992,22 +1022,24 @@ export const OrderModal: React.FC<OrderModalProps> = ({
                               e.stopPropagation();
                               handleDownloadAttachment(existing);
                             }}
-                            className="p-1.5 rounded-lg bg-emerald-50 hover:bg-emerald-600 hover:text-white text-emerald-700 transition"
+                            className="p-1.5 rounded-lg bg-emerald-50 dark:bg-emerald-950/50 hover:bg-emerald-600 hover:text-white text-emerald-700 dark:text-emerald-300 transition"
                             title="Baixar Arquivo"
                           >
                             <Download className="w-3.5 h-3.5" />
                           </button>
-                          <button
-                            type="button"
-                            onClick={e => {
-                              e.stopPropagation();
-                              handleRemoveAttachment(slotDef.key);
-                            }}
-                            className="p-1.5 rounded-lg bg-rose-50 hover:bg-rose-600 hover:text-white text-rose-600 transition"
-                            title="Remover Anexo"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                          </button>
+                          {canEdit && (
+                            <button
+                              type="button"
+                              onClick={e => {
+                                e.stopPropagation();
+                                handleRemoveAttachment(slotDef.key);
+                              }}
+                              className="p-1.5 rounded-lg bg-rose-50 dark:bg-rose-950/50 hover:bg-rose-600 hover:text-white text-rose-600 dark:text-rose-400 transition"
+                              title="Remover Anexo"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          )}
                         </>
                       )}
                     </div>
@@ -1018,13 +1050,13 @@ export const OrderModal: React.FC<OrderModalProps> = ({
           </div>
 
           {/* Multi-Select Parts Selection */}
-          <div className="border border-slate-200 rounded-2xl p-4 bg-slate-50/50">
+          <div className="border border-slate-200 dark:border-slate-800 rounded-2xl p-4 bg-slate-50/50 dark:bg-slate-800/30">
             <div className="flex items-center justify-between mb-3">
               <div>
-                <h4 className="text-sm font-bold text-slate-800 uppercase">Peças (Seleção Múltipla)</h4>
-                <p className="text-xs text-slate-500">Selecione os itens do checklist aplicados nesta OS</p>
+                <h4 className="text-sm font-bold text-slate-800 dark:text-slate-100 uppercase">Peças (Seleção Múltipla)</h4>
+                <p className="text-xs text-slate-500 dark:text-slate-400">Selecione os itens do checklist aplicados nesta OS</p>
               </div>
-              <div className="bg-amber-100 text-amber-800 font-bold text-xs px-2.5 py-1 rounded-lg">
+              <div className="bg-amber-100 dark:bg-amber-950/50 text-amber-800 dark:text-amber-300 font-bold text-xs px-2.5 py-1 rounded-lg">
                 {formData.pecasSelecionadas.length} selecionadas
               </div>
             </div>
@@ -1036,7 +1068,7 @@ export const OrderModal: React.FC<OrderModalProps> = ({
                 placeholder="Filtrar peças do catálogo..."
                 value={partSearch}
                 onChange={e => setPartSearch(e.target.value)}
-                className="w-full bg-white border border-slate-200 rounded-xl pl-9 pr-3 py-2 text-xs font-medium text-slate-700 focus:outline-none focus:border-amber-500"
+                className="w-full bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl pl-9 pr-3 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 focus:outline-none focus:border-amber-500"
               />
             </div>
 
@@ -1047,11 +1079,12 @@ export const OrderModal: React.FC<OrderModalProps> = ({
                   <button
                     key={idx}
                     type="button"
+                    disabled={!canEdit}
                     onClick={() => handlePartToggle(part)}
                     className={`flex items-center justify-between p-2 rounded-xl text-left text-xs font-semibold transition border ${
                       selected
                         ? 'bg-amber-500 text-white border-amber-600 shadow-sm'
-                        : 'bg-white text-slate-700 border-slate-200 hover:border-slate-300'
+                        : 'bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 border-slate-200 dark:border-slate-700 hover:border-slate-300 dark:hover:border-slate-600'
                     }`}
                   >
                     <span className="truncate pr-2">{part}</span>
@@ -1061,13 +1094,14 @@ export const OrderModal: React.FC<OrderModalProps> = ({
               })}
             </div>
 
-            <div className="mt-3 pt-3 border-t border-slate-200">
-              <label className="block text-xs font-bold text-slate-600 uppercase mb-1">Resumo das Peças</label>
+            <div className="mt-3 pt-3 border-t border-slate-200 dark:border-slate-700">
+              <label className="block text-xs font-bold text-slate-600 dark:text-slate-400 uppercase mb-1">Resumo das Peças</label>
               <input
                 type="text"
+                disabled={!canEdit}
                 value={formData.resumoPecas}
                 onChange={e => setFormData({ ...formData, resumoPecas: e.target.value })}
-                className="w-full bg-white border border-slate-200 rounded-xl px-3 py-2 text-xs font-medium text-slate-700 focus:outline-none focus:border-amber-500"
+                className="w-full bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl px-3 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 focus:outline-none focus:border-amber-500 disabled:opacity-70"
                 placeholder="Resumo gerado automaticamente ao marcar peças ou digite manualmente..."
               />
             </div>
@@ -1075,59 +1109,63 @@ export const OrderModal: React.FC<OrderModalProps> = ({
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
             <div>
-              <label className="block text-xs font-bold text-slate-600 uppercase mb-1">
+              <label className="block text-xs font-bold text-slate-600 dark:text-slate-400 uppercase mb-1">
                 Peças / Detalhamento (Obs.)
               </label>
               <input
                 type="text"
+                disabled={!canEdit}
                 value={formData.pecasObservacao}
                 onChange={e => setFormData({ ...formData, pecasObservacao: e.target.value })}
-                className="w-full bg-slate-50 border border-slate-200 rounded-xl px-3 py-2 text-sm font-medium text-slate-800 focus:outline-none focus:border-amber-500"
+                className="w-full bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl px-3 py-2 text-sm font-medium text-slate-800 dark:text-slate-100 focus:outline-none focus:border-amber-500 disabled:opacity-70"
                 placeholder="Ex: 2 dobradiças, 1 gaxeta..."
               />
             </div>
 
             <div>
-              <label className="block text-xs font-bold text-slate-600 uppercase mb-1">
+              <label className="block text-xs font-bold text-slate-600 dark:text-slate-400 uppercase mb-1">
                 Referência / Código Interno
               </label>
               <input
                 type="text"
+                disabled={!canEdit}
                 value={formData.referenciaAmbev}
                 onChange={e => setFormData({ ...formData, referenciaAmbev: e.target.value })}
-                className="w-full bg-slate-50 border border-slate-200 rounded-xl px-3 py-2 text-sm font-medium text-slate-800 focus:outline-none focus:border-amber-500"
+                className="w-full bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl px-3 py-2 text-sm font-medium text-slate-800 dark:text-slate-100 focus:outline-none focus:border-amber-500 disabled:opacity-70"
                 placeholder="Código / referência interna..."
               />
             </div>
           </div>
 
           <div>
-            <label className="block text-xs font-bold text-slate-600 uppercase mb-1">Observações</label>
+            <label className="block text-xs font-bold text-slate-600 dark:text-slate-400 uppercase mb-1">Observações</label>
             <textarea
               rows={2}
+              disabled={!canEdit}
               value={formData.observacoes}
               onChange={e => setFormData({ ...formData, observacoes: e.target.value })}
-              className="w-full bg-slate-50 border border-slate-200 rounded-xl px-3 py-2 text-sm font-medium text-slate-800 focus:outline-none focus:border-amber-500"
+              className="w-full bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl px-3 py-2 text-sm font-medium text-slate-800 dark:text-slate-100 focus:outline-none focus:border-amber-500 disabled:opacity-70"
               placeholder="Observações adicionais..."
             />
           </div>
 
           {/* Refrigeration Technical Checklist & Final Temp */}
           {features.refrigerationChecklistAndQr && (
-            <div className="border border-sky-200 rounded-2xl p-4 bg-sky-50/40 space-y-3">
+            <div className="border border-sky-200 dark:border-sky-900 rounded-2xl p-4 bg-sky-50/40 dark:bg-sky-950/20 space-y-3">
               <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-                <div className="flex items-center space-x-2 text-sky-900 font-bold text-xs uppercase">
-                  <Thermometer className="w-4 h-4 text-sky-600" />
+                <div className="flex items-center space-x-2 text-sky-900 dark:text-sky-300 font-bold text-xs uppercase">
+                  <Thermometer className="w-4 h-4 text-sky-600 dark:text-sky-400" />
                   <span>Checklist Técnico de Refrigeração &amp; Teste Final</span>
                 </div>
                 <div className="flex items-center space-x-2">
-                  <label className="text-xs font-bold text-slate-600">Temp. Final:</label>
+                  <label className="text-xs font-bold text-slate-600 dark:text-slate-300">Temp. Final:</label>
                   <input
                     type="text"
+                    disabled={!canEdit}
                     value={formData.temperaturaFinal || ''}
                     onChange={e => setFormData({ ...formData, temperaturaFinal: e.target.value })}
                     placeholder="Ex: -5,2°C ou +2°C"
-                    className="w-36 bg-white border border-sky-200 rounded-lg px-2.5 py-1 text-xs font-bold text-slate-800 focus:outline-none focus:border-sky-500"
+                    className="w-36 bg-white dark:bg-slate-900 border border-sky-200 dark:border-sky-800 rounded-lg px-2.5 py-1 text-xs font-bold text-slate-800 dark:text-slate-100 focus:outline-none focus:border-sky-500 disabled:opacity-70"
                   />
                 </div>
               </div>
@@ -1140,6 +1178,7 @@ export const OrderModal: React.FC<OrderModalProps> = ({
                     <button
                       key={idx}
                       type="button"
+                      disabled={!canEdit}
                       onClick={() => {
                         const next = checked
                           ? currentList.filter(x => x !== item)
@@ -1149,7 +1188,7 @@ export const OrderModal: React.FC<OrderModalProps> = ({
                       className={`flex items-center justify-between p-2 rounded-xl text-left text-xs font-semibold border transition ${
                         checked
                           ? 'bg-sky-600 text-white border-sky-700 shadow-sm'
-                          : 'bg-white text-slate-700 border-slate-200 hover:border-sky-300'
+                          : 'bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 border-slate-200 dark:border-slate-700 hover:border-sky-300'
                       }`}
                     >
                       <span className="pr-2">{item}</span>
@@ -1163,21 +1202,21 @@ export const OrderModal: React.FC<OrderModalProps> = ({
 
           {/* Order Timeline */}
           {features.technicianAndTimeline && (formData.historico || []).length > 0 && (
-            <div className="border border-slate-200 rounded-2xl p-4 bg-slate-50/60 space-y-2">
-              <div className="flex items-center space-x-2 text-slate-700 font-bold text-xs uppercase">
-                <Clock className="w-4 h-4 text-indigo-600" />
+            <div className="border border-slate-200 dark:border-slate-800 rounded-2xl p-4 bg-slate-50/60 dark:bg-slate-800/30 space-y-2">
+              <div className="flex items-center space-x-2 text-slate-700 dark:text-slate-200 font-bold text-xs uppercase">
+                <Clock className="w-4 h-4 text-indigo-600 dark:text-indigo-400" />
                 <span>Linha do Tempo da OS ({(formData.historico || []).length})</span>
               </div>
               <div className="max-h-32 overflow-y-auto space-y-1.5 pr-1">
                 {(formData.historico || []).map((entry, idx) => (
                   <div
                     key={idx}
-                    className="bg-white border border-slate-200 rounded-lg px-3 py-1.5 flex items-center justify-between gap-2 text-xs"
+                    className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg px-3 py-1.5 flex items-center justify-between gap-2 text-xs"
                   >
                     <div className="truncate">
-                      <span className="font-bold text-slate-800">{entry.action}</span>
+                      <span className="font-bold text-slate-800 dark:text-slate-100">{entry.action}</span>
                       {entry.detail && (
-                        <span className="text-slate-500 ml-2">— {entry.detail}</span>
+                        <span className="text-slate-500 dark:text-slate-400 ml-2">— {entry.detail}</span>
                       )}
                     </div>
                     <span className="text-[11px] font-mono text-slate-400 shrink-0">{entry.at}</span>
@@ -1188,9 +1227,9 @@ export const OrderModal: React.FC<OrderModalProps> = ({
           )}
 
           {/* Footer Buttons */}
-          <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3 pt-4 border-t border-slate-100">
+          <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3 pt-4 border-t border-slate-100 dark:border-slate-800">
             <div>
-              {!willMoveToCompleted && formData.osOrcamento.trim() && (
+              {canEdit && canConclude && !willMoveToCompleted && formData.osOrcamento.trim() && (
                 <button
                   type="button"
                   onClick={handleSaveAndConclude}
@@ -1205,16 +1244,18 @@ export const OrderModal: React.FC<OrderModalProps> = ({
               <button
                 type="button"
                 onClick={onClose}
-                className="px-4 py-2.5 rounded-xl text-sm font-bold text-slate-600 hover:bg-slate-100 transition"
+                className="px-4 py-2.5 rounded-xl text-sm font-bold text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition"
               >
-                Cancelar
+                {canEdit ? 'Cancelar' : 'Fechar'}
               </button>
-              <button
-                type="submit"
-                className="px-6 py-2.5 bg-amber-500 hover:bg-amber-600 text-white rounded-xl text-sm font-bold shadow-md transition transform active:scale-95"
-              >
-                Salvar Ordem de Serviço
-              </button>
+              {canEdit && (
+                <button
+                  type="submit"
+                  className="px-6 py-2.5 bg-amber-500 hover:bg-amber-600 text-white rounded-xl text-sm font-bold shadow-md transition transform active:scale-95"
+                >
+                  Salvar Ordem de Serviço
+                </button>
+              )}
             </div>
           </div>
         </form>

@@ -260,14 +260,14 @@ export const DateInput: React.FC<DateInputProps> = ({
           ref={popoverRef}
           style={{ top: popoverPos.top, left: popoverPos.left, width: 276 }}
           onMouseDown={e => e.stopPropagation()}
-          className="fixed z-[9999] bg-white rounded-2xl shadow-2xl border border-slate-200 p-3 text-slate-800 select-none"
+          className="fixed z-[9999] bg-white dark:bg-slate-900 rounded-2xl shadow-2xl border border-slate-200 dark:border-slate-700 p-3 text-slate-800 dark:text-slate-100 select-none"
         >
           {/* Month / Year Header */}
           <div className="flex items-center justify-between gap-1 mb-2.5">
             <button
               type="button"
               onClick={handlePrevMonth}
-              className="p-1.5 rounded-lg hover:bg-slate-100 text-slate-600"
+              className="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300"
               title="Mês anterior"
             >
               <ChevronLeft className="w-4 h-4" />
@@ -277,7 +277,7 @@ export const DateInput: React.FC<DateInputProps> = ({
               <select
                 value={viewMonth}
                 onChange={e => setViewMonth(Number(e.target.value))}
-                className="bg-slate-50 border border-slate-200 rounded-lg px-1.5 py-1 text-xs font-bold text-slate-800 focus:outline-none"
+                className="bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg px-1.5 py-1 text-xs font-bold text-slate-800 dark:text-slate-100 focus:outline-none"
               >
                 {MONTHS_PT.map((m, idx) => (
                   <option key={m} value={idx}>
@@ -288,7 +288,7 @@ export const DateInput: React.FC<DateInputProps> = ({
               <select
                 value={viewYear}
                 onChange={e => setViewYear(Number(e.target.value))}
-                className="bg-slate-50 border border-slate-200 rounded-lg px-1.5 py-1 text-xs font-bold text-slate-800 focus:outline-none"
+                className="bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg px-1.5 py-1 text-xs font-bold text-slate-800 dark:text-slate-100 focus:outline-none"
               >
                 {yearOptions.map(y => (
                   <option key={y} value={y}>
@@ -301,7 +301,7 @@ export const DateInput: React.FC<DateInputProps> = ({
             <button
               type="button"
               onClick={handleNextMonth}
-              className="p-1.5 rounded-lg hover:bg-slate-100 text-slate-600"
+              className="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300"
               title="Próximo mês"
             >
               <ChevronRight className="w-4 h-4" />
@@ -403,8 +403,8 @@ export const DateInput: React.FC<DateInputProps> = ({
         className={
           className ||
           (compact
-            ? 'w-32 bg-white border-2 border-amber-500 rounded-md px-2 py-0.5 pr-7 text-xs font-bold text-slate-900 shadow-sm focus:outline-none'
-            : 'w-full bg-slate-50 border border-slate-200 rounded-xl px-3 py-2 pr-9 text-sm font-medium text-slate-800 focus:outline-none focus:border-amber-500')
+            ? 'w-32 bg-white dark:bg-slate-900 border-2 border-amber-500 rounded-md px-2 py-0.5 pr-7 text-xs font-bold text-slate-900 dark:text-slate-100 shadow-sm focus:outline-none'
+            : 'w-full bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl px-3 py-2 pr-9 text-sm font-medium text-slate-800 dark:text-slate-100 focus:outline-none focus:border-amber-500')
         }
       />
       <button

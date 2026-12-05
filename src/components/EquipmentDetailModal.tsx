@@ -3,6 +3,7 @@ import jsPDF from 'jspdf';
 import autoTable from 'jspdf-autotable';
 import {
   AlertTriangle,
+  Barcode,
   Camera,
   Check,
   Download,
@@ -13,6 +14,7 @@ import {
   MessageSquarePlus,
   Pencil,
   Printer,
+  QrCode,
   Receipt,
   Save,
   Tag,
@@ -34,17 +36,19 @@ import {
   type MovementLog,
   type Observation,
 } from '../types';
+import { BarcodeLabelModal } from './BarcodeLabelModal';
+import { PrintOptionsModal, type PrintSheetSections } from './PrintOptionsModal';
 
 interface EquipmentDetailModalProps {
   rg: string | null;
-  initialTab?: 'dados' | 'observacoes' | 'anexos' | 'fiscal' | 'historico';
+  initialTab?: 'dados' | 'observacoes' | 'anexos' | 'fiscal' | 'oficina' | 'historico';
   user: AuthUser;
   company: CompanySettings;
   catalogs: CatalogItem[];
   syncTrigger: number;
   onClose: () => void;
   onUpdated: () => void;
-  onOpenInOficina?: () => void;
+  onOpenInOficina?: (rg: string) => void;
 }
 
 interface DetailResponse {
@@ -53,6 +57,8 @@ interface DetailResponse {
   movements: MovementLog[];
   attachments: AttachmentItem[];
   fiscalRecords: FiscalRecord[];
+  oficinaOrders?: Array<Record<string, unknown>>;
+  oficinaAttachments?: Array<Record<string, unknown>>;
 }
 
 export const EquipmentDetailModal: React.FC<EquipmentDetailModalProps> = ({
@@ -105,6 +111,9 @@ export const EquipmentDetailModal: React.FC<EquipmentDetailModalProps> = ({
     reason: '',
     observations: '',
   });
+  const [printOptsOpen, setPrintOptsOpen] = useState(false);
+  const [labelModalOpen, setLabelModalOpen] = useState(false);
+  const [labelInitialMode, setLabelInitialMode] = useState<'BARCODE' | 'QR'>('BARCODE');
 
   useEffect(() => {
     setTab(initialTab);
@@ -114,11 +123,24 @@ export const EquipmentDetailModal: React.FC<EquipmentDetailModalProps> = ({
   const canAttachments = user.role === 'ADMINISTRADOR' || user.permissions.includes('manage_attachments');
   const canFiscal = user.role === 'ADMINISTRADOR' || user.permissions.includes('manage_fiscal');
   const canExit = user.role === 'ADMINISTRADOR' || user.permissions.includes('record_exit');
+  const canPrint = user.role === 'ADMINISTRADOR' || user.permissions.includes('print_reports');
 
   const statusCatalog = useMemo(() => catalogs.filter((c) => c.catalog_type === 'STATUS'), [catalogs]);
   const condicaoCatalog = useMemo(() => catalogs.filter((c) => c.catalog_type === 'CONDICAO'), [catalogs]);
   const cddCatalog = useMemo(() => catalogs.filter((c) => c.catalog_type === 'CDD'), [catalogs]);
   const customFields = useMemo(() => catalogs.filter((c) => c.catalog_type === 'CAMPO_PERSONALIZADO'), [catalogs]);
+  const mergedTagOptions = useMemo(() => {
+    const dynamicTags = catalogs.filter((c) => c.catalog_type === 'MARCACAO_ESTOQUE');
+    const seen = new Set(EQUIPMENT_TAG_OPTIONS.map((t) => t.value.toLowerCase()));
+    const list = EQUIPMENT_TAG_OPTIONS.map((t) => ({ value: t.value, label: t.label }));
+    for (const d of dynamicTags) {
+      if (!seen.has(d.name.toLowerCase())) {
+        seen.add(d.name.toLowerCase());
+        list.push({ value: d.name, label: d.name });
+      }
+    }
+    return list;
+  }, [catalogs]);
 
   const loadDetail = useCallback(async () => {
     if (!rg) return;
@@ -363,8 +385,9 @@ export const EquipmentDetailModal: React.FC<EquipmentDetailModalProps> = ({
   const eq = detail?.equipment;
   const blocked = eq ? isBlockedEquipment(eq) : false;
 
-  const handlePrintSheetPdf = () => {
+  const handlePrintSheetPdf = (sections: PrintSheetSections) => {
     if (!detail || !eq) return;
+    setPrintOptsOpen(false);
     const doc = new jsPDF({ orientation: 'portrait', unit: 'mm', format: 'a4' });
     const pageWidth = doc.internal.pageSize.getWidth();
     const nowStr = new Date().toLocaleString('pt-BR');
@@ -406,40 +429,52 @@ export const EquipmentDetailModal: React.FC<EquipmentDetailModalProps> = ({
       currentY += 10;
     }
 
-    const techRows: Array<[string, string, string, string]> = [
-      ['RG', eq.rg, 'CDD', eq.cdd || '—'],
-      ['Logomarca', eq.logomarca || '—', 'Modelo', eq.modelo || '—'],
-      ['Etiqueta', eq.etiqueta || '—', 'Patrimônio', eq.patrimonio || '—'],
-      ['Status', eq.status || '—', 'Condição', eq.condicao || '—'],
-      ['Data Entrada Estoque', eq.data_estoque || '—', 'Data Fabricação', eq.data_fabricacao || '—'],
-      ['Voltagem', eq.voltagem || '—', 'Endereço Estoque', eq.endereco || '—'],
-      ['NF Log Smart', eq.nf || '—', 'OS / HU', `${eq.os || '—'} / ${eq.hu || '—'}`],
-      ['Contrato', eq.contrato || '—', 'STA', eq.sta || '—'],
-      ['Descrição', eq.descricao || '—', 'Legenda', eq.legenda || '—'],
-      ['Cliente Nacional', eq.cliente_nacional || '—', 'Canal / Conectividade', `${eq.canal || '—'} / ${eq.conectividade || '—'}`],
-    ];
+    if (sections.fichaTecnica) {
+      const techRows: Array<[string, string, string, string]> = [
+        ['RG', eq.rg, 'CDD', eq.cdd || '—'],
+        ['Logomarca', eq.logomarca || '—', 'Modelo', eq.modelo || '—'],
+        ['Etiqueta', eq.etiqueta || '—', 'Patrimônio', eq.patrimonio || '—'],
+        ['Status', eq.status || '—', 'Condição', eq.condicao || '—'],
+        ['Data Entrada Estoque', eq.data_estoque || '—', 'Data Fabricação', eq.data_fabricacao || '—'],
+        ['Voltagem', eq.voltagem || '—', 'Endereço Estoque', eq.endereco || '—'],
+        ['NF Log Smart', eq.nf || '—', 'OS / HU', `${eq.os || '—'} / ${eq.hu || '—'}`],
+        ['Contrato', eq.contrato || '—', 'STA', eq.sta || '—'],
+        ['Descrição', eq.descricao || '—', 'Legenda', eq.legenda || '—'],
+        ['Cliente Nacional', eq.cliente_nacional || '—', 'Canal / Conectividade', `${eq.canal || '—'} / ${eq.conectividade || '—'}`],
+      ];
 
-    for (const cf of customFields) {
-      techRows.push([cf.name, customValues[cf.name] || '—', '', '']);
+      for (const cf of customFields) {
+        techRows.push([cf.name, customValues[cf.name] || '—', '', '']);
+      }
+
+      autoTable(doc, {
+        startY: currentY,
+        head: [['Campo', 'Valor', 'Campo', 'Valor']],
+        body: techRows,
+        styles: { fontSize: 8, cellPadding: 2 },
+        headStyles: { fillColor: [30, 64, 175], textColor: 255 },
+        columnStyles: {
+          0: { fontStyle: 'bold', cellWidth: 34 },
+          2: { fontStyle: 'bold', cellWidth: 34 },
+        },
+      });
+      currentY = (doc as unknown as { lastAutoTable?: { finalY: number } }).lastAutoTable?.finalY ?? currentY + 40;
     }
 
-    autoTable(doc, {
-      startY: currentY,
-      head: [['Campo', 'Valor', 'Campo', 'Valor']],
-      body: techRows,
-      styles: { fontSize: 8, cellPadding: 2 },
-      headStyles: { fillColor: [30, 64, 175], textColor: 255 },
-      columnStyles: {
-        0: { fontStyle: 'bold', cellWidth: 34 },
-        2: { fontStyle: 'bold', cellWidth: 34 },
-      },
-    });
-
-    const lastY = (doc as unknown as { lastAutoTable?: { finalY: number } }).lastAutoTable?.finalY ?? currentY + 60;
-
-    if (detail.fiscalRecords.length > 0) {
+    if (sections.marcacao && (eq.tag_type || eq.tag_comment)) {
       autoTable(doc, {
-        startY: lastY + 5,
+        startY: currentY + 4,
+        head: [['Marcação Operacional', 'Comentário']],
+        body: [[eq.tag_type || '—', eq.tag_comment || '—']],
+        styles: { fontSize: 8, cellPadding: 2 },
+        headStyles: { fillColor: [8, 145, 178], textColor: 255 },
+      });
+      currentY = (doc as unknown as { lastAutoTable?: { finalY: number } }).lastAutoTable?.finalY ?? currentY + 18;
+    }
+
+    if (sections.fiscal && detail.fiscalRecords.length > 0) {
+      autoTable(doc, {
+        startY: currentY + 5,
         head: [['Tipo NF', 'Número', 'Situação', 'Data Emissão', 'Observações']],
         body: detail.fiscalRecords.map((f) => [
           f.nf_type === 'RETORNO' ? 'NF de Retorno' : 'NF de Armazenagem',
@@ -451,13 +486,12 @@ export const EquipmentDetailModal: React.FC<EquipmentDetailModalProps> = ({
         styles: { fontSize: 8, cellPadding: 2 },
         headStyles: { fillColor: [15, 118, 110], textColor: 255 },
       });
+      currentY = (doc as unknown as { lastAutoTable?: { finalY: number } }).lastAutoTable?.finalY ?? currentY + 20;
     }
 
-    const fiscalY = (doc as unknown as { lastAutoTable?: { finalY: number } }).lastAutoTable?.finalY ?? lastY + 10;
-
-    if (detail.observations.length > 0) {
+    if (sections.observacoes && detail.observations.length > 0) {
       autoTable(doc, {
-        startY: fiscalY + 5,
+        startY: currentY + 5,
         head: [['Data / Hora', 'Usuário', 'Observação Técnica']],
         body: detail.observations.map((o) => [
           new Date(o.created_at).toLocaleString('pt-BR'),
@@ -467,9 +501,27 @@ export const EquipmentDetailModal: React.FC<EquipmentDetailModalProps> = ({
         styles: { fontSize: 8, cellPadding: 2 },
         headStyles: { fillColor: [51, 65, 85], textColor: 255 },
       });
+      currentY = (doc as unknown as { lastAutoTable?: { finalY: number } }).lastAutoTable?.finalY ?? currentY + 20;
     }
 
-    const obsY = (doc as unknown as { lastAutoTable?: { finalY: number } }).lastAutoTable?.finalY ?? fiscalY + 10;
+    const oficinaList = detail.oficinaOrders || [];
+    if (sections.oficina && oficinaList.length > 0) {
+      autoTable(doc, {
+        startY: currentY + 5,
+        head: [['OS Orç.', 'Situação', 'Parecer Técnico', 'Técnico', 'Data Aval.', 'Peças / Obs.']],
+        body: oficinaList.map((o) => [
+          String(o.osOrcamento || o.osReprocesso || 'S/N'),
+          String(o.situacaoAtual || '—'),
+          String(o.parecerTecnico || '—'),
+          String(o.tecnicoResponsavel || '—'),
+          String(o.dataAvaliacao || '—'),
+          String(o.resumoPecas || o.observacoes || '—'),
+        ]),
+        styles: { fontSize: 7.8, cellPadding: 2 },
+        headStyles: { fillColor: [217, 119, 6], textColor: 255 },
+      });
+      currentY = (doc as unknown as { lastAutoTable?: { finalY: number } }).lastAutoTable?.finalY ?? currentY + 20;
+    }
 
     const printableMovements = detail.movements.filter(
       (m) =>
@@ -477,11 +529,11 @@ export const EquipmentDetailModal: React.FC<EquipmentDetailModalProps> = ({
         !/carga inicial|carregado na base inicial/i.test(m.summary || '')
     );
 
-    if (printableMovements.length > 0) {
+    if (sections.historico && printableMovements.length > 0) {
       autoTable(doc, {
-        startY: obsY + 5,
+        startY: currentY + 5,
         head: [['Data / Hora', 'Ação', 'Resumo', 'Usuário']],
-        body: printableMovements.slice(0, 12).map((m) => [
+        body: printableMovements.slice(0, 18).map((m) => [
           new Date(m.created_at).toLocaleString('pt-BR'),
           m.action_type,
           m.summary,
@@ -542,32 +594,60 @@ export const EquipmentDetailModal: React.FC<EquipmentDetailModalProps> = ({
               </div>
             )}
           </div>
-          <div className="flex items-center gap-2 shrink-0 no-print">
+          <div className="flex flex-wrap items-center gap-1.5 shrink-0 no-print">
             {detail && (
               <>
                 <button
                   type="button"
-                  onClick={handlePrintSheetPdf}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-white rounded-lg whitespace-nowrap"
-                  style={{ backgroundColor: 'var(--tec-button-bg)' }}
-                  title="Gerar PDF da Ficha Completa para Impressão"
+                  onClick={() => {
+                    setLabelInitialMode('BARCODE');
+                    setLabelModalOpen(true);
+                  }}
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 whitespace-nowrap"
+                  title="Gerar etiqueta de código de barras (Pimaco 4083)"
                 >
-                  <Printer className="w-3.5 h-3.5" />
-                  Imprimir Ficha (PDF)
+                  <Barcode className="w-3.5 h-3.5" />
+                  <span className="hidden sm:inline">Cód. Barras</span>
                 </button>
                 <button
                   type="button"
-                  onClick={() => window.print()}
-                  className="hidden sm:inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 whitespace-nowrap"
-                  title="Imprimir tela atual direto na impressora"
+                  onClick={() => {
+                    setLabelInitialMode('QR');
+                    setLabelModalOpen(true);
+                  }}
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-lg border border-blue-300 dark:border-blue-800 text-blue-700 dark:text-blue-300 bg-blue-50/70 dark:bg-blue-950/30 hover:bg-blue-100 dark:hover:bg-blue-950/50 whitespace-nowrap"
+                  title="Ver e imprimir etiqueta no QR Code"
                 >
-                  <Printer className="w-3.5 h-3.5" />
-                  Imprimir Tela
+                  <QrCode className="w-3.5 h-3.5" />
+                  <span>Ver no QR code</span>
                 </button>
+                {canPrint && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => setPrintOptsOpen(true)}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-white rounded-lg whitespace-nowrap"
+                      style={{ backgroundColor: 'var(--tec-button-bg)' }}
+                      title="Escolher seções e gerar PDF da Ficha"
+                    >
+                      <Printer className="w-3.5 h-3.5" />
+                      Imprimir Ficha (PDF)
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => window.print()}
+                      className="hidden sm:inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 whitespace-nowrap"
+                      title="Imprimir tela atual direto na impressora"
+                    >
+                      <Printer className="w-3.5 h-3.5" />
+                      Imprimir Tela
+                    </button>
+                  </>
+                )}
                 {onOpenInOficina && (
                   <button
                     type="button"
-                    onClick={onOpenInOficina}
+                    onClick={() => onOpenInOficina(rg)}
                     className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg bg-amber-500 hover:bg-amber-600 text-white whitespace-nowrap"
                     title="Ir para o módulo Oficina (OS)"
                   >
@@ -594,6 +674,7 @@ export const EquipmentDetailModal: React.FC<EquipmentDetailModalProps> = ({
             { id: 'observacoes', label: `Observações (${detail?.observations.length ?? 0})` },
             { id: 'anexos', label: `Fotos & Anexos (${detail?.attachments.length ?? 0})` },
             { id: 'fiscal', label: `Controle Fiscal (${detail?.fiscalRecords.length ?? 0})` },
+            { id: 'oficina', label: `Oficina (OS) (${detail?.oficinaOrders?.length ?? 0})` },
             { id: 'historico', label: 'Histórico & Saída' },
           ].map((t) => (
             <button
@@ -744,7 +825,7 @@ export const EquipmentDetailModal: React.FC<EquipmentDetailModalProps> = ({
                       className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800"
                     >
                       <option value="">Sem marcação</option>
-                      {EQUIPMENT_TAG_OPTIONS.map((t) => (
+                      {mergedTagOptions.map((t) => (
                         <option key={t.value} value={t.value}>
                           {t.label}
                         </option>
@@ -1245,6 +1326,101 @@ export const EquipmentDetailModal: React.FC<EquipmentDetailModalProps> = ({
             </div>
           )}
 
+          {detail && tab === 'oficina' && (
+            <div className="space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="text-sm font-semibold flex items-center gap-2">
+                  <Wrench className="w-4 h-4 text-amber-500" />
+                  Ordens de Serviço na Oficina ({detail.oficinaOrders?.length ?? 0})
+                </div>
+                {onOpenInOficina && (
+                  <button
+                    type="button"
+                    onClick={() => onOpenInOficina(rg)}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg bg-amber-500 hover:bg-amber-600 text-white"
+                  >
+                    <ExternalLink className="w-3.5 h-3.5" />
+                    Abrir RG {rg} na Oficina
+                  </button>
+                )}
+              </div>
+
+              {(detail.oficinaOrders || []).length === 0 ? (
+                <div className="py-10 text-center text-sm text-slate-500 border border-dashed border-slate-200 dark:border-slate-800 rounded-xl">
+                  Nenhuma Ordem de Serviço registrada na Oficina para o RG {rg}.
+                </div>
+              ) : (
+                <div className="space-y-3">
+                  {(detail.oficinaOrders || []).map((os, idx) => {
+                    const id = String(os.id || idx);
+                    const osOrc = String(os.osOrcamento || 'S/N');
+                    const osRep = String(os.osReprocesso || '');
+                    const situacao = String(os.situacaoAtual || 'EM ABERTO');
+                    const parecer = String(os.parecerTecnico || '—');
+                    const statusOs = String(os.statusOS || '—');
+                    const tecnico = String(os.tecnicoResponsavel || '—');
+                    const dataAval = String(os.dataAvaliacao || '—');
+                    const dataFim = String(os.dataFinalizacao || '—');
+                    const resumoPecas = String(os.resumoPecas || '');
+                    const obs = String(os.observacoes || '');
+                    return (
+                      <div
+                        key={id}
+                        className="p-4 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/40 space-y-2 text-xs"
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="font-mono font-bold text-sm text-slate-900 dark:text-slate-100">
+                              OS Orçamento: {osOrc}
+                            </span>
+                            {osRep && (
+                              <span className="font-mono font-semibold text-indigo-700 dark:text-indigo-400">
+                                · Reprocesso: {osRep}
+                              </span>
+                            )}
+                          </div>
+                          <span
+                            className={`px-2 py-0.5 rounded font-bold uppercase text-[11px] ${
+                              situacao.toUpperCase().includes('CONCLUID')
+                                ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300'
+                                : 'bg-amber-100 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300'
+                            }`}
+                          >
+                            {situacao}
+                          </span>
+                        </div>
+                        <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-slate-600 dark:text-slate-300">
+                          <div>
+                            <span className="font-semibold text-slate-500">Parecer:</span> {parecer}
+                          </div>
+                          <div>
+                            <span className="font-semibold text-slate-500">Status OS:</span> {statusOs}
+                          </div>
+                          <div>
+                            <span className="font-semibold text-slate-500">Técnico:</span> {tecnico}
+                          </div>
+                          <div>
+                            <span className="font-semibold text-slate-500">Aval. / Fim:</span> {dataAval} / {dataFim}
+                          </div>
+                        </div>
+                        {resumoPecas && (
+                          <div className="text-slate-700 dark:text-slate-200">
+                            <span className="font-semibold text-slate-500">Peças:</span> {resumoPecas}
+                          </div>
+                        )}
+                        {obs && (
+                          <div className="text-slate-700 dark:text-slate-200">
+                            <span className="font-semibold text-slate-500">Obs.:</span> {obs}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          )}
+
           {detail && tab === 'historico' && (
             <div className="space-y-5">
               {canExit && eq?.is_active === 1 && (
@@ -1337,6 +1513,23 @@ export const EquipmentDetailModal: React.FC<EquipmentDetailModalProps> = ({
           )}
         </div>
       </div>
+
+      <PrintOptionsModal
+        open={printOptsOpen}
+        rg={rg}
+        onClose={() => setPrintOptsOpen(false)}
+        onConfirm={handlePrintSheetPdf}
+      />
+
+      {eq && (
+        <BarcodeLabelModal
+          isOpen={labelModalOpen}
+          onClose={() => setLabelModalOpen(false)}
+          equipments={[eq]}
+          company={company}
+          initialViewMode={labelInitialMode}
+        />
+      )}
     </div>
   );
 };

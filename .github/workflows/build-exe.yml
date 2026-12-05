@@ -1,4 +1,4 @@
-name: Build ESTOQUE TEC. MOVIMENTAÇÃO (Windows x64 EXE)
+name: Build ESTOQUE TEC. MOVIMENTAÇÃO (Windows x64 EXE + Setup.exe)
 
 on:
   push:
@@ -42,22 +42,33 @@ jobs:
         run: |
           pyinstaller --clean --noconfirm python_server/TEC.spec
 
-      - name: Montar pacote final Windows 10/11 64-bit
+      - name: Montar pacote portátil Windows 10/11 64-bit (.zip)
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path release_bundle | Out-Null
           Copy-Item dist/ControleEstoqueTEC.exe release_bundle/ControleEstoqueTEC.exe
           Copy-Item windows_scripts/*.bat release_bundle/
           Copy-Item -Recurse docs release_bundle/docs
+          @{ version = "2.6.0"; builtAt = (Get-Date).ToString("o") } | ConvertTo-Json | Set-Content release_bundle/manifest.json -Encoding UTF8
           Compress-Archive -Path release_bundle/* -DestinationPath ControleEstoqueTEC-Windows-x64.zip -Force
 
-      - name: Publicar Artefato para Download
+      - name: Compilar Instalador de Um Clique (Setup.exe via Inno Setup)
+        shell: pwsh
+        run: |
+          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup -y --no-progress
+          }
+          & $iscc "windows_scripts\tec_setup.iss"
+
+      - name: Publicar Artefatos para Download
         uses: actions/upload-artifact@v4
         with:
           name: ControleEstoqueTEC-Windows-x64
           path: |
             dist/ControleEstoqueTEC.exe
             ControleEstoqueTEC-Windows-x64.zip
+            dist_installer/*Setup*.exe
           retention-days: 90
 
       - name: Criar GitHub Release (quando houver tag v*)
@@ -67,3 +78,4 @@ jobs:
           files: |
             dist/ControleEstoqueTEC.exe
             ControleEstoqueTEC-Windows-x64.zip
+            dist_installer/*Setup*.exe

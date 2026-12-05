@@ -2,7 +2,11 @@ import fs from 'node:fs';
 import path from 'node:path';
 import Database from 'better-sqlite3';
 import { hashPassword } from './auth.ts';
+import { createSyncSnapshotBackup } from './backup.ts';
 import { ensureTecDirectories, writeSystemLog } from './paths.ts';
+
+export const APP_VERSION = '2.6.0';
+export const CURRENT_SCHEMA_VERSION = 2;
 
 export interface LogSmartSeedRecord {
   STA: string;
@@ -52,7 +56,6 @@ export const ALL_EQUIPMENT_COLUMNS = [
   { key: 'hu', label: 'HU', logSmartKey: 'HU' },
   { key: 'contrato', label: 'Contrato', logSmartKey: 'Contrato' },
   { key: 'sta', label: 'STA', logSmartKey: 'STA' },
-  { key: 'data_estoque', label: 'Data Estoque', logSmartKey: 'Data Estoque' },
   { key: 'data_fabricacao', label: 'Data Fabricação', logSmartKey: 'Data Fabricação' },
   { key: 'quantidade', label: 'Quantidade', logSmartKey: 'Quantidade' },
   { key: 'reservado', label: 'Reservado', logSmartKey: 'Reservado' },
@@ -82,11 +85,12 @@ export function normalizePtSql(value: unknown): string {
 export function getDb(): Database.Database {
   if (!dbInstance) {
     const dbPath = getDbPath();
+    const hadExistingDb = fs.existsSync(dbPath) && fs.statSync(dbPath).size > 4096;
     dbInstance = new Database(dbPath);
     dbInstance.pragma('journal_mode = WAL');
     dbInstance.pragma('foreign_keys = ON');
     dbInstance.function('NORM_PT', { deterministic: true }, normalizePtSql);
-    initializeSchema(dbInstance);
+    initializeSchema(dbInstance, hadExistingDb);
     seedInitialDatabase(dbInstance);
   }
   return dbInstance;
@@ -104,7 +108,68 @@ export function reopenDb(): Database.Database {
   return getDb();
 }
 
-export function initializeSchema(db: Database.Database): void {
+export function recordAuditLog(
+  db: Database.Database,
+  opts: {
+    module: 'ESTOQUE' | 'OFICINA' | 'INVENTARIO' | 'IMPORTACAO' | 'FISCAL' | 'SISTEMA' | 'USUARIOS';
+    action: string;
+    entityRg?: string;
+    entityId?: string | number;
+    summary: string;
+    details?: unknown;
+    userId?: number | null;
+    userName: string;
+  }
+): void {
+  try {
+    const now = new Date().toISOString();
+    db.prepare(`
+      INSERT INTO audit_logs (module, action, entity_rg, entity_id, summary, details_json, user_id, user_name, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      opts.module,
+      opts.action,
+      String(opts.entityRg || ''),
+      opts.entityId !== undefined && opts.entityId !== null ? String(opts.entityId) : '',
+      opts.summary,
+      JSON.stringify(opts.details || {}),
+      opts.userId ?? null,
+      opts.userName || 'Sistema',
+      now
+    );
+  } catch {
+    // Non-blocking audit write
+  }
+}
+
+export function initializeSchema(db: Database.Database, hadExistingDb = false): void {
+  // Check existing schema version BEFORE running migrations on an existing DB
+  if (hadExistingDb) {
+    try {
+      const hasSettings = db
+        .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='app_settings'")
+        .get();
+      let storedSchemaVersion = 0;
+      if (hasSettings) {
+        const verRow = db.prepare("SELECT value_json FROM app_settings WHERE key = 'schema_version'").get() as
+          | { value_json: string }
+          | undefined;
+        if (verRow) {
+          storedSchemaVersion = Number(JSON.parse(verRow.value_json)) || 0;
+        }
+      }
+      if (storedSchemaVersion < CURRENT_SCHEMA_VERSION) {
+        createSyncSnapshotBackup(
+          db,
+          'Sistema (Pré-Migração)',
+          `Backup automático pré-migração v${storedSchemaVersion} -> v${CURRENT_SCHEMA_VERSION}`
+        );
+      }
+    } catch (err) {
+      writeSystemLog('WARN', 'Aviso ao criar backup pré-migração', { error: String(err) });
+    }
+  }
+
   db.exec(`
     CREATE TABLE IF NOT EXISTS users (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -197,6 +262,24 @@ export function initializeSchema(db: Database.Database): void {
 
     CREATE INDEX IF NOT EXISTS idx_movements_rg ON movement_logs(equipment_rg);
 
+    CREATE TABLE IF NOT EXISTS audit_logs (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      module TEXT NOT NULL,
+      action TEXT NOT NULL,
+      entity_rg TEXT NOT NULL DEFAULT '',
+      entity_id TEXT NOT NULL DEFAULT '',
+      summary TEXT NOT NULL,
+      details_json TEXT NOT NULL DEFAULT '{}',
+      user_id INTEGER,
+      user_name TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_audit_logs_created ON audit_logs(created_at);
+    CREATE INDEX IF NOT EXISTS idx_audit_logs_module ON audit_logs(module);
+    CREATE INDEX IF NOT EXISTS idx_audit_logs_rg ON audit_logs(entity_rg);
+    CREATE INDEX IF NOT EXISTS idx_audit_logs_user ON audit_logs(user_name);
+
     CREATE TABLE IF NOT EXISTS attachments (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       equipment_rg TEXT NOT NULL,
@@ -288,10 +371,30 @@ export function initializeSchema(db: Database.Database): void {
       scanned_by TEXT NOT NULL,
       scanned_at TEXT NOT NULL,
       resolved_action TEXT NOT NULL DEFAULT 'PENDENTE',
+      review_status TEXT NOT NULL DEFAULT 'CONFIRMADO',
+      duplicate_count INTEGER NOT NULL DEFAULT 0,
+      last_duplicate_at TEXT,
+      last_duplicate_by TEXT,
+      override_reason TEXT NOT NULL DEFAULT '',
       FOREIGN KEY (inventory_id) REFERENCES inventories(id) ON DELETE CASCADE
     );
 
     CREATE INDEX IF NOT EXISTS idx_inv_scans_inv ON inventory_scans(inventory_id);
+
+    CREATE TABLE IF NOT EXISTS inventory_duplicate_logs (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      inventory_id INTEGER NOT NULL,
+      rg TEXT NOT NULL,
+      first_scanned_by TEXT NOT NULL,
+      first_scanned_at TEXT NOT NULL,
+      attempted_by TEXT NOT NULL,
+      attempted_at TEXT NOT NULL,
+      was_overridden INTEGER NOT NULL DEFAULT 0,
+      override_reason TEXT NOT NULL DEFAULT '',
+      FOREIGN KEY (inventory_id) REFERENCES inventories(id) ON DELETE CASCADE
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_inv_dups_inv ON inventory_duplicate_logs(inventory_id);
 
     CREATE TABLE IF NOT EXISTS exit_history (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -348,6 +451,18 @@ export function initializeSchema(db: Database.Database): void {
       notes TEXT NOT NULL DEFAULT ''
     );
 
+    CREATE TABLE IF NOT EXISTS system_updates (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      version TEXT NOT NULL,
+      package_name TEXT NOT NULL,
+      package_type TEXT NOT NULL,
+      status TEXT NOT NULL,
+      backup_filename TEXT NOT NULL DEFAULT '',
+      notes TEXT NOT NULL DEFAULT '',
+      applied_by TEXT NOT NULL,
+      applied_at TEXT NOT NULL
+    );
+
     CREATE TABLE IF NOT EXISTS oficina_state (
       key TEXT PRIMARY KEY,
       value_json TEXT NOT NULL,
@@ -363,10 +478,14 @@ export function initializeSchema(db: Database.Database): void {
       size_bytes INTEGER NOT NULL DEFAULT 0,
       rel_path TEXT NOT NULL,
       uploaded_at TEXT NOT NULL,
+      rg TEXT NOT NULL DEFAULT '',
+      uploaded_by TEXT NOT NULL DEFAULT 'Sistema',
+      created_at TEXT NOT NULL DEFAULT '',
       UNIQUE(order_id, slot)
     );
   `);
 
+  // Additive migrations on equipments
   const equipCols = db.prepare('PRAGMA table_info(equipments)').all() as Array<{ name: string }>;
   const colNames = new Set(equipCols.map((c) => c.name));
   if (!colNames.has('cliente_nacional')) {
@@ -399,6 +518,40 @@ export function initializeSchema(db: Database.Database): void {
   }
   db.exec('CREATE INDEX IF NOT EXISTS idx_equipments_tag_type ON equipments(tag_type)');
 
+  // Additive migrations on inventory_scans
+  const scanCols = new Set(
+    (db.prepare('PRAGMA table_info(inventory_scans)').all() as Array<{ name: string }>).map((c) => c.name)
+  );
+  if (!scanCols.has('review_status')) {
+    db.exec(`ALTER TABLE inventory_scans ADD COLUMN review_status TEXT NOT NULL DEFAULT 'CONFIRMADO'`);
+  }
+  if (!scanCols.has('duplicate_count')) {
+    db.exec(`ALTER TABLE inventory_scans ADD COLUMN duplicate_count INTEGER NOT NULL DEFAULT 0`);
+  }
+  if (!scanCols.has('last_duplicate_at')) {
+    db.exec(`ALTER TABLE inventory_scans ADD COLUMN last_duplicate_at TEXT`);
+  }
+  if (!scanCols.has('last_duplicate_by')) {
+    db.exec(`ALTER TABLE inventory_scans ADD COLUMN last_duplicate_by TEXT`);
+  }
+  if (!scanCols.has('override_reason')) {
+    db.exec(`ALTER TABLE inventory_scans ADD COLUMN override_reason TEXT NOT NULL DEFAULT ''`);
+  }
+
+  // Additive migrations on oficina_attachments
+  const ofAttCols = new Set(
+    (db.prepare('PRAGMA table_info(oficina_attachments)').all() as Array<{ name: string }>).map((c) => c.name)
+  );
+  if (!ofAttCols.has('rg')) {
+    db.exec(`ALTER TABLE oficina_attachments ADD COLUMN rg TEXT NOT NULL DEFAULT ''`);
+  }
+  if (!ofAttCols.has('uploaded_by')) {
+    db.exec(`ALTER TABLE oficina_attachments ADD COLUMN uploaded_by TEXT NOT NULL DEFAULT 'Sistema'`);
+  }
+  if (!ofAttCols.has('created_at')) {
+    db.exec(`ALTER TABLE oficina_attachments ADD COLUMN created_at TEXT NOT NULL DEFAULT ''`);
+  }
+
   const prefRows = db
     .prepare("SELECT user_id, value_json FROM user_preferences WHERE pref_key = 'visible_columns'")
     .all() as Array<{ user_id: number; value_json: string }>;
@@ -416,6 +569,13 @@ export function initializeSchema(db: Database.Database): void {
       // ignore invalid json
     }
   }
+
+  const now = new Date().toISOString();
+  db.prepare(`
+    INSERT INTO app_settings (key, value_json, updated_at)
+    VALUES ('schema_version', ?, ?)
+    ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at
+  `).run(JSON.stringify(CURRENT_SCHEMA_VERSION), now);
 }
 
 export function seedInitialDatabase(db: Database.Database): void {
@@ -433,73 +593,88 @@ export function seedInitialDatabase(db: Database.Database): void {
     insertUser.run('consulta', 'Consulta Estoque', hashPassword('con1234'), 'CONSULTA', now, now);
   }
 
-  const settingsCount = (db.prepare('SELECT COUNT(*) as c FROM app_settings').get() as { c: number }).c;
-  if (settingsCount === 0) {
-    const insertSetting = db.prepare(
-      'INSERT INTO app_settings (key, value_json, updated_at) VALUES (?, ?, ?)'
-    );
-    insertSetting.run(
-      'company',
-      JSON.stringify({
-        name: 'REFRIMAXX - BRASÍLIA · Oficina TEC',
-        cnpj: '',
-        address: '',
-        phone: '',
-        logoDataUrl: '',
-      }),
-      now
-    );
-    insertSetting.run(
-      'theme',
-      JSON.stringify({
-        mode: 'light',
-        primary: '#1E40AF',
-        secondary: '#0F766E',
-        background: '#F4F5F7',
-        surface: '#FFFFFF',
-        menuBg: '#FFFFFF',
-        buttonBg: '#1E40AF',
-      }),
-      now
-    );
-    insertSetting.run(
-      'inventory_rules',
-      JSON.stringify({
-        blockDuplicates: true,
-        allowUnregisteredRegistration: true,
-        requireConferenceBeforeApply: true,
-        weeklyDay: 'Segunda-feira',
-        quarterlyReminderDays: 90,
-      }),
-      now
-    );
-    insertSetting.run(
-      'backup_config',
-      JSON.stringify({
-        autoDailyEnabled: true,
-        autoHour: '23:00',
-        retentionCount: 14,
-        lastAutoBackupDate: '',
-      }),
-      now
-    );
-  } else {
-    const companyRow = db.prepare("SELECT value_json FROM app_settings WHERE key = 'company'").get() as
-      | { value_json: string }
-      | undefined;
-    if (companyRow) {
-      try {
-        const parsed = JSON.parse(companyRow.value_json);
-        if (parsed && typeof parsed.address === 'string' && parsed.address.trim() === 'Brasília / Gama - DF') {
-          parsed.address = '';
-          db.prepare("UPDATE app_settings SET value_json = ?, updated_at = ? WHERE key = 'company'").run(
-            JSON.stringify(parsed),
-            now
-          );
-        }
-      } catch {
-        // ignore invalid json
+  const upsertSettingIfAbsent = db.prepare(
+    'INSERT OR IGNORE INTO app_settings (key, value_json, updated_at) VALUES (?, ?, ?)'
+  );
+
+  upsertSettingIfAbsent.run(
+    'company',
+    JSON.stringify({
+      name: 'REFRIMAXX - BRASÍLIA · Oficina TEC',
+      cnpj: '',
+      address: '',
+      phone: '',
+      logoDataUrl: '',
+    }),
+    now
+  );
+  upsertSettingIfAbsent.run(
+    'theme',
+    JSON.stringify({
+      mode: 'light',
+      primary: '#1E40AF',
+      secondary: '#0F766E',
+      background: '#F4F5F7',
+      surface: '#FFFFFF',
+      menuBg: '#FFFFFF',
+      buttonBg: '#1E40AF',
+    }),
+    now
+  );
+  upsertSettingIfAbsent.run(
+    'inventory_rules',
+    JSON.stringify({
+      blockDuplicates: true,
+      allowUnregisteredRegistration: true,
+      requireConferenceBeforeApply: true,
+      weeklyDay: 'Segunda-feira',
+      quarterlyReminderDays: 90,
+    }),
+    now
+  );
+  upsertSettingIfAbsent.run(
+    'backup_config',
+    JSON.stringify({
+      autoDailyEnabled: true,
+      autoHour: '23:00',
+      retentionCount: 14,
+      lastAutoBackupDate: '',
+    }),
+    now
+  );
+  upsertSettingIfAbsent.run(
+    'alerts_config',
+    JSON.stringify({
+      maintenanceAlertDays: 7,
+      lowPartThreshold: 2,
+    }),
+    now
+  );
+  upsertSettingIfAbsent.run(
+    'https_config',
+    JSON.stringify({
+      enabled: true,
+      port: 3443,
+    }),
+    now
+  );
+  upsertSettingIfAbsent.run('current_version', JSON.stringify(APP_VERSION), now);
+
+  const companyRow = db.prepare("SELECT value_json FROM app_settings WHERE key = 'company'").get() as
+    | { value_json: string }
+    | undefined;
+  if (companyRow) {
+    try {
+      const parsed = JSON.parse(companyRow.value_json);
+      if (parsed && typeof parsed.address === 'string' && parsed.address.trim() === 'Brasília / Gama - DF') {
+        parsed.address = '';
+        db.prepare("UPDATE app_settings SET value_json = ?, updated_at = ? WHERE key = 'company'").run(
+          JSON.stringify(parsed),
+          now
+        );
       }
+    } catch {
+      // ignore invalid json
     }
   }
 
@@ -653,7 +828,6 @@ export function seedInitialDatabase(db: Database.Database): void {
     }
   }
 
-  // Always ensure all distinct active equipment values (especially Condição, Status, CDD, Marca) are synced to catalogs
   syncEquipmentCatalogs(db);
 }
 
@@ -670,14 +844,47 @@ export function syncEquipmentCatalogs(db: Database.Database): void {
   ];
   const insertCat = db.prepare(`
     INSERT OR IGNORE INTO catalogs (catalog_type, name, color, metadata_json, sort_order, is_active)
-    VALUES (?, ?, ?, '{}', 99, 1)
+    VALUES (?, ?, ?, ?, ?, 1)
   `);
   for (const [name, color] of defaultConditions) {
     const existsLower = db
       .prepare('SELECT id FROM catalogs WHERE catalog_type = ? AND LOWER(TRIM(name)) = LOWER(TRIM(?))')
       .get('CONDICAO', name);
     if (!existsLower) {
-      insertCat.run('CONDICAO', name, color);
+      insertCat.run('CONDICAO', name, color, '{}', 99);
+    }
+  }
+
+  // Seed default editable Stock Markings (MARCACAO_ESTOQUE) if table has none for that type
+  const existingMarkingsCount = (
+    db.prepare("SELECT COUNT(*) as c FROM catalogs WHERE catalog_type = 'MARCACAO_ESTOQUE'").get() as { c: number }
+  ).c;
+  if (existingMarkingsCount === 0) {
+    const defaultMarkings: Array<[string, string, string, number]> = [
+      ['Saída em Contingência', '#D97706', 'SAIDA_CONTINGENCIA', 1],
+      ['Outras Saídas', '#7C3AED', 'OUTRAS_SAIDAS', 2],
+      ['Em Análise', '#0891B2', 'EM_ANALISE', 3],
+    ];
+    for (const [name, color, code, order] of defaultMarkings) {
+      insertCat.run('MARCACAO_ESTOQUE', name, color, JSON.stringify({ code }), order);
+    }
+  }
+
+  // Seed default editable Oficina catalogs (situations + pareceres) if none exist
+  const existingOfSit = (
+    db.prepare("SELECT COUNT(*) as c FROM catalogs WHERE catalog_type = 'OFICINA_SITUACAO'").get() as { c: number }
+  ).c;
+  if (existingOfSit === 0) {
+    const sits: Array<[string, string, number]> = [
+      ['ORÇAMENTO APROVADO', '#15803D', 1],
+      ['AGUARDANDO APROVAÇÃO', '#D97706', 2],
+      ['EM MANUTENÇÃO', '#1D4ED8', 3],
+      ['AGUARDANDO PEÇA', '#7C3AED', 4],
+      ['CONCLUÍDA', '#0F766E', 5],
+      ['REPROVADO / SUCATA', '#DC2626', 6],
+    ];
+    for (const [name, color, order] of sits) {
+      insertCat.run('OFICINA_SITUACAO', name, color, '{}', order);
     }
   }
 
@@ -698,8 +905,9 @@ export function syncEquipmentCatalogs(db: Database.Database): void {
         .prepare('SELECT id FROM catalogs WHERE catalog_type = ? AND LOWER(TRIM(name)) = LOWER(TRIM(?))')
         .get(type, r.val);
       if (!existsLower) {
-        insertCat.run(type, r.val, color);
+        insertCat.run(type, r.val, color, '{}', 99);
       }
     }
   }
 }
+

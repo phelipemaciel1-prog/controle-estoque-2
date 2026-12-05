@@ -6,6 +6,7 @@ import {
   ArrowDown,
   ArrowUp,
   ArrowUpDown,
+  Barcode,
   CheckSquare,
   ChevronDown,
   ChevronLeft,
@@ -15,6 +16,7 @@ import {
   Eye,
   Plus,
   Printer,
+  QrCode,
   RotateCcw,
   Search,
   Square,
@@ -39,6 +41,7 @@ import {
   type Equipment,
   type EquipmentTagType,
 } from '../types';
+import { BarcodeLabelModal } from './BarcodeLabelModal';
 import { ColumnConfiguratorModal } from './ColumnConfiguratorModal';
 
 interface StockDashboardProps {
@@ -112,6 +115,8 @@ export const StockDashboard: React.FC<StockDashboardProps> = ({
   const [markSaving, setMarkSaving] = useState(false);
   const [deleteConfirmOpen, setDeleteConfirmOpen] = useState(false);
   const [deletingBatch, setDeletingBatch] = useState(false);
+  const [labelModalItems, setLabelModalItems] = useState<Equipment[]>([]);
+  const [labelInitialMode, setLabelInitialMode] = useState<'BARCODE' | 'QR'>('BARCODE');
   const [createModalOpen, setCreateModalOpen] = useState(false);
   const [newEquip, setNewEquip] = useState({
     rg: '',
@@ -125,8 +130,13 @@ export const StockDashboard: React.FC<StockDashboardProps> = ({
     voltagem: '220',
   });
 
-  const canEdit = user.role === 'ADMINISTRADOR' || user.permissions.includes('edit_stock');
-  const canBatch = user.role === 'ADMINISTRADOR' || user.permissions.includes('batch_edit');
+  const isAdmin = user.role === 'ADMINISTRADOR';
+  const canCreate = isAdmin || user.permissions.includes('create_stock');
+  const canEdit = isAdmin || user.permissions.includes('edit_stock');
+  const canBatch = isAdmin || user.permissions.includes('batch_edit');
+  const canDelete = isAdmin || user.permissions.includes('delete_stock');
+  const canExport = isAdmin || user.permissions.includes('export_reports');
+  const canPrint = isAdmin || user.permissions.includes('print_reports');
 
   useEffect(() => {
     const t = window.setTimeout(() => {
@@ -208,6 +218,23 @@ export const StockDashboard: React.FC<StockDashboardProps> = ({
     () => catalogs.filter((c) => c.catalog_type === 'CAMPO_PERSONALIZADO'),
     [catalogs]
   );
+  const mergedTagOptions = useMemo(() => {
+    const dynamicTags = catalogs.filter((c) => c.catalog_type === 'MARCACAO_ESTOQUE');
+    const seen = new Set(EQUIPMENT_TAG_OPTIONS.map((t) => t.value.toLowerCase()));
+    const list = EQUIPMENT_TAG_OPTIONS.map((t) => ({ ...t }));
+    for (const d of dynamicTags) {
+      if (!seen.has(d.name.toLowerCase())) {
+        seen.add(d.name.toLowerCase());
+        list.push({
+          value: d.name,
+          label: d.name,
+          rowClass: 'bg-cyan-50/80 dark:bg-cyan-950/30 hover:bg-cyan-100/70 dark:hover:bg-cyan-950/45 border-l-4 border-l-cyan-500',
+          badgeClass: 'bg-cyan-100 text-cyan-900 border-cyan-300 dark:bg-cyan-950/60 dark:text-cyan-200 dark:border-cyan-700',
+        });
+      }
+    }
+    return list;
+  }, [catalogs]);
 
   const statusColorMap = useMemo(() => {
     const map = new Map<string, string>();
@@ -402,6 +429,24 @@ export const StockDashboard: React.FC<StockDashboardProps> = ({
   const summary = data?.summary;
   const pageItems = data?.items || [];
   const allOnPageSelected = pageItems.length > 0 && pageItems.every((i) => selectedRgs.includes(i.rg));
+
+  const handleOpenBatchLabels = async (mode: 'BARCODE' | 'QR' = 'BARCODE') => {
+    if (selectedRgs.length === 0) return;
+    setLabelInitialMode(mode);
+    const selSet = new Set(selectedRgs);
+    const matchedOnPage = pageItems.filter((i) => selSet.has(i.rg));
+    if (matchedOnPage.length === selectedRgs.length || matchedOnPage.length >= 10) {
+      setLabelModalItems(matchedOnPage.slice(0, 10));
+      return;
+    }
+    try {
+      const resp = await apiFetch<EquipmentsResponse>('/api/equipments?all=1');
+      const allMatched = resp.items.filter((i) => selSet.has(i.rg));
+      setLabelModalItems((allMatched.length > 0 ? allMatched : matchedOnPage).slice(0, 10));
+    } catch {
+      setLabelModalItems(matchedOnPage.slice(0, 10));
+    }
+  };
 
   const handlePrintDashboardPdf = async (scope: 'page' | 'all' | 'selected') => {
     setPrintMenuOpen(false);
@@ -722,7 +767,7 @@ export const StockDashboard: React.FC<StockDashboardProps> = ({
             >
               <option value="TODOS">Marcação: Todas</option>
               <option value="MARCADOS">Somente Marcados</option>
-              {EQUIPMENT_TAG_OPTIONS.map((t) => (
+              {mergedTagOptions.map((t) => (
                 <option key={t.value} value={t.value}>
                   {t.label}
                 </option>
@@ -743,65 +788,67 @@ export const StockDashboard: React.FC<StockDashboardProps> = ({
               Personalizar Colunas ({orderedVisibleColumns.length})
             </button>
 
-            <div className="relative">
-              <button
-                type="button"
-                disabled={printingPdf}
-                onClick={() => setPrintMenuOpen((v) => !v)}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap disabled:opacity-50"
-              >
-                <Printer className="w-3.5 h-3.5" />
-                {printingPdf ? 'Gerando PDF...' : 'Imprimir Tela'}
-                <ChevronDown className="w-3.5 h-3.5 opacity-60" />
-              </button>
-              {printMenuOpen && (
-                <>
-                  <div
-                    className="fixed inset-0 z-20"
-                    onClick={() => setPrintMenuOpen(false)}
-                    aria-hidden="true"
-                  />
-                  <div className="absolute left-0 mt-1 w-72 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl shadow-lg z-30 p-1.5 text-xs space-y-1">
-                    <button
-                      type="button"
-                      onClick={() => handlePrintDashboardPdf('page')}
-                      className="w-full text-left px-3 py-2 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 font-medium"
-                    >
-                      PDF — O que está na tela ({pageItems.length} itens)
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => handlePrintDashboardPdf('all')}
-                      className="w-full text-left px-3 py-2 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 font-medium"
-                    >
-                      PDF — Todos filtrados ({data?.total ?? 0} itens)
-                    </button>
-                    {selectedRgs.length > 0 && (
+            {canPrint && (
+              <div className="relative">
+                <button
+                  type="button"
+                  disabled={printingPdf}
+                  onClick={() => setPrintMenuOpen((v) => !v)}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap disabled:opacity-50"
+                >
+                  <Printer className="w-3.5 h-3.5" />
+                  {printingPdf ? 'Gerando PDF...' : 'Imprimir Tela'}
+                  <ChevronDown className="w-3.5 h-3.5 opacity-60" />
+                </button>
+                {printMenuOpen && (
+                  <>
+                    <div
+                      className="fixed inset-0 z-20"
+                      onClick={() => setPrintMenuOpen(false)}
+                      aria-hidden="true"
+                    />
+                    <div className="absolute left-0 mt-1 w-72 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl shadow-lg z-30 p-1.5 text-xs space-y-1">
                       <button
                         type="button"
-                        onClick={() => handlePrintDashboardPdf('selected')}
-                        className="w-full text-left px-3 py-2 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 font-medium text-blue-600 dark:text-blue-400"
+                        onClick={() => handlePrintDashboardPdf('page')}
+                        className="w-full text-left px-3 py-2 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 font-medium"
                       >
-                        PDF — Somente selecionados ({selectedRgs.length})
+                        PDF — O que está na tela ({pageItems.length} itens)
                       </button>
-                    )}
-                    <div className="border-t border-slate-200 dark:border-slate-800 my-1" />
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setPrintMenuOpen(false);
-                        window.setTimeout(() => window.print(), 60);
-                      }}
-                      className="w-full text-left px-3 py-2 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300"
-                    >
-                      Imprimir direto na impressora (Ctrl+P)
-                    </button>
-                  </div>
-                </>
-              )}
-            </div>
+                      <button
+                        type="button"
+                        onClick={() => handlePrintDashboardPdf('all')}
+                        className="w-full text-left px-3 py-2 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 font-medium"
+                      >
+                        PDF — Todos filtrados ({data?.total ?? 0} itens)
+                      </button>
+                      {selectedRgs.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => handlePrintDashboardPdf('selected')}
+                          className="w-full text-left px-3 py-2 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 font-medium text-blue-600 dark:text-blue-400"
+                        >
+                          PDF — Somente selecionados ({selectedRgs.length})
+                        </button>
+                      )}
+                      <div className="border-t border-slate-200 dark:border-slate-800 my-1" />
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setPrintMenuOpen(false);
+                          window.setTimeout(() => window.print(), 60);
+                        }}
+                        className="w-full text-left px-3 py-2 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300"
+                      >
+                        Imprimir direto na impressora (Ctrl+P)
+                      </button>
+                    </div>
+                  </>
+                )}
+              </div>
+            )}
 
-            {canEdit && (
+            {canCreate && (
               <button
                 type="button"
                 onClick={() => setCreateModalOpen(true)}
@@ -848,12 +895,23 @@ export const StockDashboard: React.FC<StockDashboardProps> = ({
                 )}
                 <button
                   type="button"
-                  onClick={() => onQuickExportSelected(selectedRgs)}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-blue-300 dark:border-blue-800 text-blue-700 dark:text-blue-300 hover:bg-blue-50 dark:hover:bg-blue-950/40 whitespace-nowrap"
+                  onClick={() => handleOpenBatchLabels('BARCODE')}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 whitespace-nowrap"
+                  title="Imprimir folha Pimaco 4083 (Código de Barras ou QR Code)"
                 >
-                  Exportar Selecionados ({selectedRgs.length})
+                  <Barcode className="w-3.5 h-3.5" />
+                  Etiquetas Pimaco ({Math.min(selectedRgs.length, 10)})
                 </button>
-                {(canEdit || canBatch) && (
+                {canExport && (
+                  <button
+                    type="button"
+                    onClick={() => onQuickExportSelected(selectedRgs)}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-blue-300 dark:border-blue-800 text-blue-700 dark:text-blue-300 hover:bg-blue-50 dark:hover:bg-blue-950/40 whitespace-nowrap"
+                  >
+                    Exportar Selecionados ({selectedRgs.length})
+                  </button>
+                )}
+                {canDelete && (
                   <button
                     type="button"
                     onClick={() => setDeleteConfirmOpen(true)}
@@ -961,7 +1019,7 @@ export const StockDashboard: React.FC<StockDashboardProps> = ({
                   const blocked = isBlockedEquipment(eq);
                   const isSelected = selectedRgs.includes(eq.rg);
                   const stColor = statusColorMap.get(eq.status) || '#475569';
-                  const tagMeta = EQUIPMENT_TAG_OPTIONS.find((t) => t.value === eq.tag_type);
+                  const tagMeta = mergedTagOptions.find((t) => t.value === eq.tag_type);
                   const useTagRowColor = Boolean(tagMeta && eq.tag_highlight === 1);
                   return (
                     <tr
@@ -1056,6 +1114,17 @@ export const StockDashboard: React.FC<StockDashboardProps> = ({
 
                       <td className="no-print px-3 py-2.5 text-right whitespace-nowrap">
                         <div className="inline-flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setLabelInitialMode('QR');
+                              setLabelModalItems([eq]);
+                            }}
+                            title="Ver no QR code / Etiqueta Pimaco"
+                            className="inline-flex items-center gap-1 px-2 py-1 text-xs font-medium rounded-md border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
+                          >
+                            <QrCode className="w-3.5 h-3.5" />
+                          </button>
                           {(canEdit || canBatch) && (
                             <button
                               type="button"
@@ -1375,8 +1444,8 @@ export const StockDashboard: React.FC<StockDashboardProps> = ({
             <div className="space-y-3 text-sm">
               <div>
                 <label className="block text-xs font-medium mb-1">Categoria da Marcação</label>
-                <div className="grid grid-cols-1 gap-2">
-                  {EQUIPMENT_TAG_OPTIONS.map((opt) => (
+                <div className="grid grid-cols-1 gap-2 max-h-56 overflow-y-auto pr-1">
+                  {mergedTagOptions.map((opt) => (
                     <label
                       key={opt.value}
                       className={`flex items-center gap-2.5 p-2.5 rounded-lg border cursor-pointer text-xs font-medium ${
@@ -1500,6 +1569,13 @@ export const StockDashboard: React.FC<StockDashboardProps> = ({
           </div>
         </div>
       )}
+      <BarcodeLabelModal
+        isOpen={labelModalItems.length > 0}
+        onClose={() => setLabelModalItems([])}
+        equipments={labelModalItems}
+        company={company}
+        initialViewMode={labelInitialMode}
+      />
     </div>
   );
 };

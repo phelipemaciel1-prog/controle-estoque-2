@@ -2,8 +2,10 @@ export type UserRole = 'ADMINISTRADOR' | 'SUPERVISOR' | 'OPERADOR' | 'CONSULTA';
 
 export type PermissionKey =
   | 'view_stock'
+  | 'create_stock'
   | 'edit_stock'
   | 'batch_edit'
+  | 'delete_stock'
   | 'import_logsmart'
   | 'approve_import'
   | 'manage_attachments'
@@ -13,10 +15,19 @@ export type PermissionKey =
   | 'approve_inventory'
   | 'record_exit'
   | 'export_reports'
+  | 'print_reports'
+  | 'view_oficina'
+  | 'create_os'
+  | 'edit_os'
+  | 'conclude_os'
+  | 'reopen_os'
+  | 'delete_os'
+  | 'manage_parts'
   | 'manage_backups'
   | 'manage_settings'
   | 'manage_users'
-  | 'reset_user_passwords';
+  | 'reset_user_passwords'
+  | 'system_update';
 
 export interface AuthUser {
   id: number;
@@ -74,14 +85,32 @@ export interface Equipment {
   tag_highlight?: number;
 }
 
-export type EquipmentTagType = '' | 'SAIDA_CONTINGENCIA' | 'OUTRAS_SAIDAS' | 'EM_ANALISE';
+export type EquipmentTagType = string;
 
 export const EQUIPMENT_TAG_OPTIONS: Array<{
-  value: Exclude<EquipmentTagType, ''>;
+  value: string;
   label: string;
   rowClass: string;
   badgeClass: string;
 }> = [
+  {
+    value: 'Equipamento em Observação',
+    label: 'Equipamento em Observação',
+    rowClass: 'bg-amber-100/80 dark:bg-amber-900/35 hover:bg-amber-200/70 dark:hover:bg-amber-900/50 border-l-4 border-l-amber-500',
+    badgeClass: 'bg-amber-100 text-amber-900 border-amber-300 dark:bg-amber-950/60 dark:text-amber-200 dark:border-amber-700',
+  },
+  {
+    value: 'Equipamento para Retrabalho',
+    label: 'Equipamento para Retrabalho',
+    rowClass: 'bg-orange-100/80 dark:bg-orange-900/35 hover:bg-orange-200/70 dark:hover:bg-orange-900/50 border-l-4 border-l-orange-500',
+    badgeClass: 'bg-orange-100 text-orange-900 border-orange-300 dark:bg-orange-950/60 dark:text-orange-200 dark:border-orange-700',
+  },
+  {
+    value: 'Aguardando Avaliação',
+    label: 'Aguardando Avaliação',
+    rowClass: 'bg-sky-100/80 dark:bg-sky-900/35 hover:bg-sky-200/70 dark:hover:bg-sky-900/50 border-l-4 border-l-sky-500',
+    badgeClass: 'bg-sky-100 text-sky-900 border-sky-300 dark:bg-sky-950/60 dark:text-sky-200 dark:border-sky-700',
+  },
   {
     value: 'SAIDA_CONTINGENCIA',
     label: 'Saída em Contingência',
@@ -149,9 +178,20 @@ export interface FiscalRecord {
   updated_at: string;
 }
 
+export type CatalogType =
+  | 'STATUS'
+  | 'CONDICAO'
+  | 'MARCA'
+  | 'CDD'
+  | 'MODELO'
+  | 'CAMPO_PERSONALIZADO'
+  | 'MARCACAO_ESTOQUE'
+  | 'OFICINA_SITUACAO'
+  | 'OFICINA_PARECER';
+
 export interface CatalogItem {
   id: number;
-  catalog_type: 'STATUS' | 'CONDICAO' | 'MARCA' | 'CDD' | 'MODELO' | 'CAMPO_PERSONALIZADO';
+  catalog_type: CatalogType;
   name: string;
   color: string;
   metadata_json: string;
@@ -224,12 +264,29 @@ export interface InventoryScan {
   inventory_id: number;
   rg: string;
   scan_status: 'ENCONTRADO' | 'NAO_CADASTRADO' | 'DIVERGENTE';
-  read_method: 'CODIGO_BARRAS' | 'OCR' | 'MANUAL';
+  read_method: 'CODIGO_BARRAS' | 'QR_CODE' | 'OCR' | 'MANUAL';
   found_cdd: string;
   notes: string;
   scanned_by: string;
   scanned_at: string;
   resolved_action: string;
+  review_status?: 'CONFIRMADO' | 'PARA_CONFERIR' | 'NAO_CADASTRADO_CONFIRMADO' | 'DESCARTADO';
+  duplicate_count?: number;
+  last_duplicate_at?: string | null;
+  last_duplicate_by?: string | null;
+  override_reason?: string;
+}
+
+export interface InventoryDuplicateLog {
+  id: number;
+  inventory_id: number;
+  rg: string;
+  first_scanned_by: string;
+  first_scanned_at: string;
+  attempted_by: string;
+  attempted_at: string;
+  was_overridden: number;
+  override_reason: string;
 }
 
 export interface ExitRecord {
@@ -272,10 +329,87 @@ export interface BackupEntry {
   filename: string;
   rel_path: string;
   size_bytes: number;
-  backup_type: 'MANUAL' | 'AUTOMATICO';
+  backup_type: 'MANUAL' | 'AUTOMATICO' | 'PRE_MIGRACAO';
   created_by: string;
   created_at: string;
   notes: string;
+}
+
+export interface AuditLogEntry {
+  id: number;
+  module: string;
+  action: string;
+  rg: string;
+  entity_id: string;
+  summary: string;
+  details_json: string;
+  user_name: string;
+  created_at: string;
+}
+
+export interface OperationalAlerts {
+  config: { maintenanceAlertDays: number; lowPartThreshold: number };
+  overdueOs: Array<{
+    id: string;
+    osOrcamento: string;
+    rg: string;
+    marca: string;
+    modelo: string;
+    situacao: string;
+    reason: string;
+  }>;
+  lowParts: Array<{ name: string; quantity?: number; reason: string }>;
+  prolongedMaintenance: Array<{
+    rg: string;
+    cdd: string;
+    logomarca: string;
+    modelo: string;
+    days: number;
+  }>;
+  pendingReviewScans: number;
+  pendingImportDiffs: number;
+  totalAlerts: number;
+}
+
+export interface SystemUpdateEntry {
+  id: number;
+  version: string;
+  package_name: string;
+  package_type: string;
+  status: string;
+  backup_filename: string;
+  notes: string;
+  applied_by: string;
+  applied_at: string;
+}
+
+export interface NetworkInfo {
+  port: number;
+  configuredPort?: number;
+  availablePorts?: number[];
+  primaryUrl: string;
+  configuredPrimaryUrl?: string;
+  qrDataUrl: string;
+  httpsEnabled?: boolean;
+  httpsPort?: number;
+  httpsActive?: boolean;
+  httpsPrimaryUrl?: string;
+  httpsQrDataUrl?: string;
+  certificate?: {
+    exists: boolean;
+    fingerprint: string;
+    expiresAt: string;
+    sans: string[];
+  };
+  currentVersion?: string;
+  lanIps: Array<{
+    interface: string;
+    ip: string;
+    url: string;
+    configuredUrl?: string;
+    httpsUrl?: string;
+  }>;
+  paths?: Record<string, string> | null;
 }
 
 export interface SyncMessage {

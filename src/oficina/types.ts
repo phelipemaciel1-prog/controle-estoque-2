@@ -178,7 +178,7 @@ export function getEffectiveFeatures(config?: Partial<AppConfig>): FeatureToggle
 }
 
 export const DEFAULT_THEME_COLORS: ThemeColors = {
-  headerBg: '#17324f',
+  headerBg: '#1e3a5f',
   accentColor: '#f59e0b',
   pageBg: '#f1f5f9',
 };

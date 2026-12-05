@@ -24,7 +24,7 @@ function buildPrintableDocumentHtml(
   const styles = collectDocumentStylesHtml();
   const safeTitle = title.replace(/</g, '&lt;').replace(/>/g, '&gt;');
   const toolbarHtml = includeToolbar
-    ? `<div class="no-print" style="position:sticky;top:0;z-index:9999;background:#17324f;color:#fff;padding:12px 20px;display:flex;align-items:center;justify-content:space-between;font-family:system-ui,sans-serif;box-shadow:0 2px 8px rgba(0,0,0,.2);">
+    ? `<div class="no-print" style="position:sticky;top:0;z-index:9999;background:#1e3a5f;color:#fff;padding:12px 20px;display:flex;align-items:center;justify-content:space-between;font-family:system-ui,sans-serif;box-shadow:0 2px 8px rgba(0,0,0,.2);">
         <div>
           <strong style="font-size:14px;">${safeTitle}</strong>
           <div style="font-size:12px;color:#fde68a;">Clique no botão ao lado ou pressione Ctrl+P para imprimir ou Salvar como PDF</div>

@@ -182,8 +182,11 @@ export const BackupModal: React.FC<BackupModalProps> = ({
 
   return (
     <div className="fixed inset-0 bg-slate-900/60 backdrop-blur-sm z-50 flex items-center justify-center p-3 sm:p-4 overflow-y-auto">
-      <div className="bg-white rounded-2xl shadow-2xl w-full max-w-2xl overflow-hidden text-slate-700">
-        <div className="bg-[#17324f] text-white px-6 py-4 flex items-center justify-between">
+      <div className="bg-white dark:bg-slate-900 rounded-2xl shadow-2xl w-full max-w-2xl overflow-hidden text-slate-700 dark:text-slate-200 border border-transparent dark:border-slate-800">
+        <div
+          style={{ backgroundColor: 'var(--tec-primary)' }}
+          className="text-white px-6 py-4 flex items-center justify-between"
+        >
           <div className="flex items-center space-x-3">
             <div className="w-10 h-10 bg-sky-500 rounded-xl flex items-center justify-center shadow">
               <Database className="w-5 h-5 text-white" />
@@ -206,34 +209,34 @@ export const BackupModal: React.FC<BackupModalProps> = ({
 
         <div className="p-6 space-y-5 max-h-[82vh] overflow-y-auto">
           {statusMsg && (
-            <div className="bg-emerald-50 border border-emerald-200 text-emerald-800 p-3.5 rounded-xl text-xs sm:text-sm font-bold flex items-center space-x-2">
+            <div className="bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 text-emerald-800 dark:text-emerald-300 p-3.5 rounded-xl text-xs sm:text-sm font-bold flex items-center space-x-2">
               <CheckCircle2 className="w-5 h-5 text-emerald-600 shrink-0" />
               <span>{statusMsg}</span>
             </div>
           )}
 
           {errorMsg && (
-            <div className="bg-rose-50 border border-rose-200 text-rose-800 p-3.5 rounded-xl text-xs sm:text-sm font-bold flex items-center space-x-2">
+            <div className="bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 text-rose-800 dark:text-rose-300 p-3.5 rounded-xl text-xs sm:text-sm font-bold flex items-center space-x-2">
               <AlertCircle className="w-5 h-5 text-rose-600 shrink-0" />
               <span>{errorMsg}</span>
             </div>
           )}
 
           {/* Auto-Save Status */}
-          <div className="bg-slate-50 border border-slate-200 rounded-xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 rounded-xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
             <div>
-              <p className="text-xs font-bold text-slate-500 uppercase">Salvamento Automático no PC</p>
-              <p className="text-sm font-bold text-slate-800 mt-0.5">
+              <p className="text-xs font-bold text-slate-500 dark:text-slate-400 uppercase">Salvamento Automático no PC</p>
+              <p className="text-sm font-bold text-slate-800 dark:text-slate-100 mt-0.5">
                 {orders.length} OS • {parts.length} Peças • Última gravação: {lastSavedAt || 'Agora'}
               </p>
               {autoSnapshot && (
-                <p className="text-xs text-emerald-700 font-semibold mt-0.5">
+                <p className="text-xs text-emerald-700 dark:text-emerald-400 font-semibold mt-0.5">
                   Cópia de segurança IndexedDB ativa ({new Date(autoSnapshot.updatedAt).toLocaleString('pt-BR')})
                 </p>
               )}
-              <p className="text-xs text-slate-500 mt-0.5">
+              <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
                 Último arquivo .json baixado:{' '}
-                <strong className="text-slate-700">
+                <strong className="text-slate-700 dark:text-slate-200">
                   {config.lastManualBackupAt
                     ? new Date(config.lastManualBackupAt).toLocaleString('pt-BR')
                     : 'Ainda não baixado'}
@@ -244,7 +247,7 @@ export const BackupModal: React.FC<BackupModalProps> = ({
               <button
                 type="button"
                 onClick={handleRestoreAutoSnapshot}
-                className="px-3.5 py-2 bg-slate-200 hover:bg-slate-300 text-slate-800 rounded-xl text-xs font-bold flex items-center justify-center space-x-1.5 shrink-0"
+                className="px-3.5 py-2 bg-slate-200 dark:bg-slate-700 hover:bg-slate-300 dark:hover:bg-slate-600 text-slate-800 dark:text-slate-100 rounded-xl text-xs font-bold flex items-center justify-center space-x-1.5 shrink-0"
               >
                 <RefreshCw className="w-3.5 h-3.5" />
                 <span>Recuperar Auto-Backup</span>
@@ -253,12 +256,12 @@ export const BackupModal: React.FC<BackupModalProps> = ({
           </div>
 
           {/* Export Backup */}
-          <div className="border border-slate-200 rounded-xl p-4 space-y-3">
-            <h4 className="text-sm font-bold text-slate-800">1. Baixar Backup Completo (.json)</h4>
-            <p className="text-xs text-slate-500">
+          <div className="border border-slate-200 dark:border-slate-700 rounded-xl p-4 space-y-3">
+            <h4 className="text-sm font-bold text-slate-800 dark:text-slate-100">1. Baixar Backup Completo (.json)</h4>
+            <p className="text-xs text-slate-500 dark:text-slate-400">
               Gera um arquivo único de backup com todas as OS adicionadas/editadas, catálogo de peças, configurações personalizadas e arquivos anexados.
             </p>
-            <label className="flex items-center space-x-2 text-xs font-semibold text-slate-700 cursor-pointer">
+            <label className="flex items-center space-x-2 text-xs font-semibold text-slate-700 dark:text-slate-200 cursor-pointer">
               <input
                 type="checkbox"
                 checked={includeAttachments}
@@ -271,7 +274,8 @@ export const BackupModal: React.FC<BackupModalProps> = ({
               type="button"
               disabled={busy}
               onClick={handleExportBackup}
-              className="w-full sm:w-auto px-5 py-2.5 bg-[#17324f] hover:bg-slate-800 disabled:opacity-50 text-white rounded-xl text-xs sm:text-sm font-bold flex items-center justify-center space-x-2 shadow"
+              style={{ backgroundColor: 'var(--tec-primary)' }}
+              className="w-full sm:w-auto px-5 py-2.5 hover:opacity-90 disabled:opacity-50 text-white rounded-xl text-xs sm:text-sm font-bold flex items-center justify-center space-x-2 shadow"
             >
               <HardDriveDownload className="w-4 h-4 text-amber-400" />
               <span>{busy ? 'Gerando Backup...' : 'Baixar Arquivo de Backup (.json)'}</span>
@@ -279,12 +283,15 @@ export const BackupModal: React.FC<BackupModalProps> = ({
           </div>
 
           {/* Restore Backup */}
-          <div className="border border-slate-200 rounded-xl p-4 space-y-3 bg-amber-50/30">
-            <h4 className="text-sm font-bold text-slate-800">2. Restaurar Backup (.json)</h4>
-            <p className="text-xs text-slate-600">
+          <div className="border border-slate-200 dark:border-slate-700 rounded-xl p-4 space-y-3 bg-amber-50/30 dark:bg-amber-950/20">
+            <h4 className="text-sm font-bold text-slate-800 dark:text-slate-100">2. Restaurar Backup (.json)</h4>
+            <p className="text-xs text-slate-600 dark:text-slate-300">
               Selecione um arquivo <code>.json</code> gerado anteriormente para restaurar seus dados em qualquer PC ou após atualizar o programa.
             </p>
-            <label className="inline-flex items-center space-x-2 px-4 py-2.5 bg-amber-500 hover:bg-amber-600 text-white rounded-xl text-xs sm:text-sm font-bold cursor-pointer shadow">
+            <label
+              style={{ backgroundColor: 'var(--tec-button-bg)' }}
+              className="inline-flex items-center space-x-2 px-4 py-2.5 hover:opacity-90 text-white rounded-xl text-xs sm:text-sm font-bold cursor-pointer shadow"
+            >
               <Upload className="w-4 h-4" />
               <span>Selecionar Backup (.json)</span>
               <input
@@ -299,19 +306,19 @@ export const BackupModal: React.FC<BackupModalProps> = ({
 
           {/* Legacy version recovery if present */}
           {legacyFound.length > 0 && (
-            <div className="border border-indigo-200 bg-indigo-50/50 rounded-xl p-4 space-y-2.5">
-              <div className="flex items-center space-x-2 text-indigo-900 font-bold text-xs uppercase">
-                <History className="w-4 h-4 text-indigo-600" />
+            <div className="border border-indigo-200 dark:border-indigo-800 bg-indigo-50/50 dark:bg-indigo-950/30 rounded-xl p-4 space-y-2.5">
+              <div className="flex items-center space-x-2 text-indigo-900 dark:text-indigo-200 font-bold text-xs uppercase">
+                <History className="w-4 h-4 text-indigo-600 dark:text-indigo-400" />
                 <span>Dados de Versões Anteriores Encontrados Neste PC</span>
               </div>
               {legacyFound.map(leg => (
                 <div
                   key={leg.sourceKey}
-                  className="bg-white border border-indigo-100 rounded-lg p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs"
+                  className="bg-white dark:bg-slate-900 border border-indigo-100 dark:border-indigo-800 rounded-lg p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs"
                 >
                   <div>
-                    <span className="font-bold text-slate-800">{leg.sourceKey}</span>
-                    <span className="text-slate-500 ml-2">({leg.orders.length} registros)</span>
+                    <span className="font-bold text-slate-800 dark:text-slate-100">{leg.sourceKey}</span>
+                    <span className="text-slate-500 dark:text-slate-400 ml-2">({leg.orders.length} registros)</span>
                   </div>
                   <div className="flex items-center gap-2">
                     <button
@@ -324,7 +331,7 @@ export const BackupModal: React.FC<BackupModalProps> = ({
                     <button
                       type="button"
                       onClick={() => handleMergeLegacy(leg, 'replace')}
-                      className="px-3 py-1.5 bg-slate-200 hover:bg-slate-300 text-slate-800 rounded-lg font-bold"
+                      className="px-3 py-1.5 bg-slate-200 dark:bg-slate-700 hover:bg-slate-300 dark:hover:bg-slate-600 text-slate-800 dark:text-slate-100 rounded-lg font-bold"
                     >
                       Restaurar Tudo
                     </button>
@@ -334,11 +341,11 @@ export const BackupModal: React.FC<BackupModalProps> = ({
             </div>
           )}
 
-          <div className="flex justify-end pt-3 border-t border-slate-100">
+          <div className="flex justify-end pt-3 border-t border-slate-100 dark:border-slate-800">
             <button
               type="button"
               onClick={onClose}
-              className="px-5 py-2.5 bg-slate-100 hover:bg-slate-200 text-slate-800 rounded-xl text-sm font-bold"
+              className="px-5 py-2.5 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-200 rounded-xl text-sm font-bold"
             >
               Fechar
             </button>

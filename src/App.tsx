@@ -1,6 +1,8 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import {
+  Bell,
   ClipboardCheck,
+  FileClock,
   FileSpreadsheet,
   FileText,
   History,
@@ -10,6 +12,7 @@ import {
   Moon,
   Recycle,
   ScanBarcode,
+  Search,
   Settings,
   Sun,
   Wifi,
@@ -17,8 +20,11 @@ import {
   Wrench,
   X,
 } from 'lucide-react';
+import { AlertsDrawer } from './components/AlertsDrawer';
+import { AuditLogModal } from './components/AuditLogModal';
 import { EquipmentDetailModal } from './components/EquipmentDetailModal';
 import { ExitsView } from './components/ExitsView';
+import { GlobalSearchModal } from './components/GlobalSearchModal';
 import { ImportView } from './components/ImportView';
 import { InventoryView } from './components/InventoryView';
 import { LoginView } from './components/LoginView';
@@ -29,7 +35,13 @@ import { ScrapFiscalView } from './components/ScrapFiscalView';
 import { SettingsBackupView } from './components/SettingsBackupView';
 import { StockDashboard } from './components/StockDashboard';
 import { apiFetch, getAuthToken, setAuthToken, useLiveSync } from './lib/api';
-import type { AuthUser, CatalogItem, CompanySettings, ThemeSettings } from './types';
+import type {
+  AuthUser,
+  CatalogItem,
+  CompanySettings,
+  OperationalAlerts,
+  ThemeSettings,
+} from './types';
 
 type NavTab =
   | 'estoque'
@@ -72,10 +84,18 @@ export default function App() {
   const [catalogs, setCatalogs] = useState<CatalogItem[]>([]);
   const [syncTrigger, setSyncTrigger] = useState(0);
 
-  // Modal equipment sheet
+  // Modal equipment sheet & topbar drawers
   const [openRg, setOpenRg] = useState<string | null>(null);
-  const [openRgTab, setOpenRgTab] = useState<'dados' | 'observacoes' | 'anexos' | 'fiscal' | 'historico'>('dados');
+  const [openRgTab, setOpenRgTab] = useState<
+    'dados' | 'observacoes' | 'anexos' | 'fiscal' | 'oficina' | 'historico'
+  >('dados');
+  const [focusedOficinaRg, setFocusedOficinaRg] = useState<string | null>(null);
   const [preselectedExportRgs, setPreselectedExportRgs] = useState<string[]>([]);
+  const [globalSearchOpen, setGlobalSearchOpen] = useState(false);
+  const [alertsDrawerOpen, setAlertsDrawerOpen] = useState(false);
+  const [auditModalOpen, setAuditModalOpen] = useState(false);
+  const [alerts, setAlerts] = useState<OperationalAlerts | null>(null);
+  const [alertsLoading, setAlertsLoading] = useState(false);
 
   // Apply theme CSS variables and dark mode class
   useEffect(() => {
@@ -142,6 +162,37 @@ export default function App() {
       .finally(() => setAuthChecked(true));
   }, [loadBootstrap, loadAuthenticatedContext]);
 
+  const loadAlerts = useCallback(async () => {
+    setAlertsLoading(true);
+    try {
+      const res = await apiFetch<OperationalAlerts>('/api/alerts');
+      setAlerts(res);
+    } catch {
+      // ignore alert polling failure
+    } finally {
+      setAlertsLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!user) return;
+    loadAlerts();
+    const interval = window.setInterval(loadAlerts, 60000);
+    return () => window.clearInterval(interval);
+  }, [user, syncTrigger, loadAlerts]);
+
+  useEffect(() => {
+    if (!user) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setGlobalSearchOpen((v) => !v);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [user]);
+
   const { connected: wsConnected } = useLiveSync(Boolean(user), () => {
     setSyncTrigger((n) => n + 1);
     loadAuthenticatedContext();
@@ -189,19 +240,38 @@ export default function App() {
     );
   }
 
-  const navItems: Array<{ id: NavTab; label: string; icon: React.ComponentType<{ className?: string }> }> = [
-    { id: 'estoque', label: 'Painel de Estoque', icon: LayoutDashboard },
-    { id: 'oficina', label: 'Oficina (OS)', icon: Wrench },
-    { id: 'importar', label: 'Importar Log Smart', icon: FileSpreadsheet },
-    { id: 'scanner', label: 'Scanner / OCR', icon: ScanBarcode },
-    { id: 'inventario', label: 'Inventário', icon: ClipboardCheck },
-    { id: 'sucatas', label: 'Sucatas & Fiscal', icon: Recycle },
-    { id: 'saidas', label: 'Histórico de Saídas', icon: History },
-    { id: 'relatorios', label: 'Relatórios & PDF', icon: FileText },
-    { id: 'configuracoes', label: 'Configurações & Backup', icon: Settings },
+  const isAdmin = user.role === 'ADMINISTRADOR';
+  const hasPerm = (p: AuthUser['permissions'][number]) => isAdmin || user.permissions.includes(p);
+
+  const allNavItems: Array<{
+    id: NavTab;
+    label: string;
+    icon: React.ComponentType<{ className?: string }>;
+    visible: boolean;
+  }> = [
+    { id: 'estoque', label: 'Painel de Estoque', icon: LayoutDashboard, visible: true },
+    { id: 'oficina', label: 'Oficina (OS)', icon: Wrench, visible: hasPerm('view_oficina') },
+    {
+      id: 'importar',
+      label: 'Importar Log Smart',
+      icon: FileSpreadsheet,
+      visible: hasPerm('import_logsmart') || hasPerm('approve_import'),
+    },
+    { id: 'scanner', label: 'Scanner / OCR', icon: ScanBarcode, visible: true },
+    { id: 'inventario', label: 'Inventário', icon: ClipboardCheck, visible: true },
+    { id: 'sucatas', label: 'Sucatas & Fiscal', icon: Recycle, visible: true },
+    { id: 'saidas', label: 'Histórico de Saídas', icon: History, visible: true },
+    {
+      id: 'relatorios',
+      label: 'Relatórios & PDF',
+      icon: FileText,
+      visible: hasPerm('export_reports') || hasPerm('print_reports'),
+    },
+    { id: 'configuracoes', label: 'Configurações & Backup', icon: Settings, visible: true },
   ];
 
-  const activeNavObj = navItems.find((n) => n.id === activeTab);
+  const navItems = allNavItems.filter((n) => n.visible);
+  const activeNavObj = navItems.find((n) => n.id === activeTab) || navItems[0];
 
   return (
     <div className="min-h-screen flex flex-col md:flex-row text-slate-900 dark:text-slate-100">
@@ -300,15 +370,56 @@ export default function App() {
               {activeNavObj?.label}
             </h1>
           </div>
-          <div className="flex items-center gap-2 md:hidden">
-            <span className="text-[11px] font-mono text-slate-500">{user.username}</span>
+          <div className="flex items-center gap-2 shrink-0">
             <button
               type="button"
-              onClick={toggleQuickDarkMode}
-              className="p-2 rounded-lg border border-slate-200 dark:border-slate-700"
+              onClick={() => setGlobalSearchOpen(true)}
+              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 text-slate-600 dark:text-slate-300"
+              title="Busca Global (Ctrl+K)"
             >
-              {theme.mode === 'dark' ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
+              <Search className="w-3.5 h-3.5" />
+              <span className="hidden sm:inline">Busca Global</span>
+              <kbd className="hidden lg:inline px-1.5 py-0.5 text-[10px] rounded bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 font-mono">
+                Ctrl+K
+              </kbd>
             </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                loadAlerts();
+                setAlertsDrawerOpen(true);
+              }}
+              className="relative p-2 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300"
+              title="Alertas Operacionais"
+            >
+              <Bell className="w-4 h-4" />
+              {(alerts?.totalAlerts ?? 0) > 0 && (
+                <span className="absolute -top-1 -right-1 min-w-[18px] h-[18px] px-1 rounded-full bg-rose-600 text-white text-[10px] font-bold flex items-center justify-center tabular-nums">
+                  {alerts!.totalAlerts > 99 ? '99+' : alerts!.totalAlerts}
+                </span>
+              )}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setAuditModalOpen(true)}
+              className="p-2 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300"
+              title="Histórico de Alterações & Auditoria"
+            >
+              <FileClock className="w-4 h-4" />
+            </button>
+
+            <div className="flex items-center gap-2 md:hidden">
+              <span className="text-[11px] font-mono text-slate-500 hidden sm:inline">{user.username}</span>
+              <button
+                type="button"
+                onClick={toggleQuickDarkMode}
+                className="p-2 rounded-lg border border-slate-200 dark:border-slate-700"
+              >
+                {theme.mode === 'dark' ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
+              </button>
+            </div>
           </div>
         </header>
 
@@ -330,10 +441,13 @@ export default function App() {
             />
           )}
 
-          {activeTab === 'oficina' && (
+          {activeTab === 'oficina' && hasPerm('view_oficina') && (
             <OficinaView
               user={user}
+              company={company}
               syncTrigger={syncTrigger}
+              focusedRg={focusedOficinaRg}
+              onClearFocusedRg={() => setFocusedOficinaRg(null)}
               onOpenEquipmentInStock={(rg) => {
                 setOpenRgTab('dados');
                 setOpenRg(rg);
@@ -346,10 +460,15 @@ export default function App() {
 
           {activeTab === 'scanner' && (
             <ScannerOcrView
+              company={company}
               syncTrigger={syncTrigger}
               onOpenEquipment={(rg) => {
                 setOpenRgTab('dados');
                 setOpenRg(rg);
+              }}
+              onOpenOficina={(rg) => {
+                setFocusedOficinaRg(rg);
+                setActiveTab('oficina');
               }}
             />
           )}
@@ -458,28 +577,40 @@ export default function App() {
               </button>
             </div>
             {[
-              { id: 'oficina' as NavTab, label: 'Oficina (Controle de OS)', icon: Wrench },
-              { id: 'sucatas' as NavTab, label: 'Sucatas & Controle Fiscal', icon: Recycle },
-              { id: 'saidas' as NavTab, label: 'Histórico de Saídas', icon: History },
-              { id: 'relatorios' as NavTab, label: 'Relatórios & PDF', icon: FileText },
-              { id: 'configuracoes' as NavTab, label: 'Configurações, Wi-Fi & Backup', icon: Settings },
-            ].map((item) => {
-              const Icon = item.icon;
-              return (
-                <button
-                  key={item.id}
-                  type="button"
-                  onClick={() => {
-                    setActiveTab(item.id);
-                    setMobileMoreOpen(false);
-                  }}
-                  className="w-full flex items-center gap-3 px-3 py-3 rounded-lg text-sm font-medium hover:bg-slate-100 dark:hover:bg-slate-800"
-                >
-                  <Icon className="w-4 h-4 text-blue-600" />
-                  {item.label}
-                </button>
-              );
-            })}
+              {
+                id: 'oficina' as NavTab,
+                label: 'Oficina (Controle de OS)',
+                icon: Wrench,
+                visible: hasPerm('view_oficina'),
+              },
+              { id: 'sucatas' as NavTab, label: 'Sucatas & Controle Fiscal', icon: Recycle, visible: true },
+              { id: 'saidas' as NavTab, label: 'Histórico de Saídas', icon: History, visible: true },
+              {
+                id: 'relatorios' as NavTab,
+                label: 'Relatórios & PDF',
+                icon: FileText,
+                visible: hasPerm('export_reports') || hasPerm('print_reports'),
+              },
+              { id: 'configuracoes' as NavTab, label: 'Configurações, Wi-Fi & Backup', icon: Settings, visible: true },
+            ]
+              .filter((item) => item.visible)
+              .map((item) => {
+                const Icon = item.icon;
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={() => {
+                      setActiveTab(item.id);
+                      setMobileMoreOpen(false);
+                    }}
+                    className="w-full flex items-center gap-3 px-3 py-3 rounded-lg text-sm font-medium hover:bg-slate-100 dark:hover:bg-slate-800"
+                  >
+                    <Icon className="w-4 h-4 text-blue-600" />
+                    {item.label}
+                  </button>
+                );
+              })}
             <button
               type="button"
               onClick={handleLogout}
@@ -502,9 +633,49 @@ export default function App() {
         syncTrigger={syncTrigger}
         onClose={() => setOpenRg(null)}
         onUpdated={() => setSyncTrigger((n) => n + 1)}
-        onOpenInOficina={() => {
+        onOpenInOficina={(targetRg) => {
           setOpenRg(null);
+          setFocusedOficinaRg(targetRg);
           setActiveTab('oficina');
+        }}
+      />
+
+      <GlobalSearchModal
+        isOpen={globalSearchOpen}
+        onClose={() => setGlobalSearchOpen(false)}
+        onOpenEquipment={(rg) => {
+          setOpenRgTab('dados');
+          setOpenRg(rg);
+        }}
+        onOpenOficina={(rg) => {
+          setFocusedOficinaRg(rg);
+          setActiveTab('oficina');
+        }}
+      />
+
+      <AlertsDrawer
+        isOpen={alertsDrawerOpen}
+        onClose={() => setAlertsDrawerOpen(false)}
+        alerts={alerts}
+        loading={alertsLoading}
+        onRefresh={loadAlerts}
+        onOpenEquipment={(rg) => {
+          setOpenRgTab('dados');
+          setOpenRg(rg);
+        }}
+        onOpenOficina={(rg) => {
+          setFocusedOficinaRg(rg);
+          setActiveTab('oficina');
+        }}
+        onNavigate={(tab) => setActiveTab(tab)}
+      />
+
+      <AuditLogModal
+        isOpen={auditModalOpen}
+        onClose={() => setAuditModalOpen(false)}
+        onOpenEquipment={(rg) => {
+          setOpenRgTab('dados');
+          setOpenRg(rg);
         }}
       />
     </div>

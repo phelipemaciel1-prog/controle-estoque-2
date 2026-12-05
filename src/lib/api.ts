@@ -23,6 +23,18 @@ export function setAuthToken(token: string | null): void {
   }
 }
 
+export class ApiError extends Error {
+  status: number;
+  data: Record<string, unknown>;
+
+  constructor(message: string, status: number, data: Record<string, unknown> = {}) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+    this.data = data;
+  }
+}
+
 export async function apiFetch<T = unknown>(url: string, options: RequestInit = {}): Promise<T> {
   const token = getAuthToken();
   const headers = new Headers(options.headers || {});
@@ -40,15 +52,19 @@ export async function apiFetch<T = unknown>(url: string, options: RequestInit = 
 
   if (!res.ok) {
     let errMsg = `Erro HTTP ${res.status}`;
+    let parsedData: Record<string, unknown> = {};
     try {
       const data = await res.json();
-      if (data && typeof data.error === 'string') {
-        errMsg = data.error;
+      if (data && typeof data === 'object') {
+        parsedData = data as Record<string, unknown>;
+        if (typeof (parsedData.error || parsedData.detail) === 'string') {
+          errMsg = String(parsedData.error || parsedData.detail);
+        }
       }
     } catch {
       // ignore json parse failure
     }
-    throw new Error(errMsg);
+    throw new ApiError(errMsg, res.status, parsedData);
   }
 
   const contentType = res.headers.get('content-type') || '';

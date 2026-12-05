@@ -13,7 +13,63 @@ const BACKUP_FOLDERS = [
   'relatorios',
   'configuracoes',
   'oficina_anexos',
+  'certs',
 ] as const;
+
+export function createSyncSnapshotBackup(
+  db: Database.Database,
+  actorName: string,
+  notes: string
+): { filename: string; sizeBytes: number; createdAt: string } {
+  const paths = ensureTecDirectories();
+  const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+  const filename = `tec_backup_auto_${stamp}_${Math.floor(Math.random() * 900 + 100)}.zip`;
+  const zipPath = path.join(paths.backups, filename);
+  const dbPath = getDbPath();
+
+  try {
+    db.pragma('wal_checkpoint(TRUNCATE)');
+  } catch {
+    // ignore wal checkpoint warning
+  }
+
+  const zip = new AdmZip();
+  if (fs.existsSync(dbPath)) {
+    zip.addLocalFile(dbPath, 'banco_de_dados', 'tec_estoque.db');
+  }
+
+  for (const folder of BACKUP_FOLDERS) {
+    const absFolder = path.join(paths.root, folder);
+    if (fs.existsSync(absFolder)) {
+      zip.addLocalFolder(absFolder, folder);
+    }
+  }
+
+  const manifest = {
+    app: 'ESTOQUE TEC. MOVIMENTAÇÃO',
+    version: '2.6.0',
+    createdAt: new Date().toISOString(),
+    createdBy: actorName,
+    backupType: 'AUTOMATICO',
+    notes,
+  };
+  zip.addFile('manifest.json', Buffer.from(JSON.stringify(manifest, null, 2), 'utf8'));
+  zip.writeZip(zipPath);
+
+  const stats = fs.statSync(zipPath);
+  const now = new Date().toISOString();
+  try {
+    db.prepare(`
+      INSERT INTO backup_history (filename, rel_path, size_bytes, backup_type, created_by, created_at, notes)
+      VALUES (?, ?, ?, 'AUTOMATICO', ?, ?, ?)
+    `).run(filename, filename, stats.size, actorName, now, notes);
+    applyBackupRetention(db);
+  } catch {
+    // Table might not exist yet during very first migration; file backup is still safely on disk
+  }
+  writeSystemLog('INFO', `Backup automático criado: ${filename}`, { notes, sizeBytes: stats.size });
+  return { filename, sizeBytes: stats.size, createdAt: now };
+}
 
 export async function createFullBackup(
   db: Database.Database,
@@ -42,7 +98,7 @@ export async function createFullBackup(
   const equipCount = (db.prepare('SELECT COUNT(*) as c FROM equipments WHERE is_active = 1').get() as { c: number }).c;
   const manifest = {
     app: 'ESTOQUE TEC. MOVIMENTAÇÃO',
-    version: '1.0.0',
+    version: '2.6.0',
     createdAt: new Date().toISOString(),
     createdBy: actorName,
     backupType,

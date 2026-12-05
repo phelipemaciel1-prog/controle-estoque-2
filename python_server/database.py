@@ -1,11 +1,16 @@
 import json
 import sqlite3
 import unicodedata
+import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any, Optional
 
 from auth import hash_password
 from paths import ensure_tec_directories, get_bundled_resource_dir
+
+APP_VERSION = "2.6.0"
+CURRENT_SCHEMA_VERSION = 2
 
 DEFAULT_USER_COLUMNS = ["cdd", "rg", "logomarca", "modelo", "etiqueta", "status", "condicao", "data_estoque"]
 ALL_EQUIPMENT_COLUMNS = [
@@ -16,7 +21,7 @@ ALL_EQUIPMENT_COLUMNS = [
 ]
 
 
-def norm_pt_sql(value) -> str:
+def norm_pt_sql(value: Any) -> str:
     if value is None:
         return ""
     s = unicodedata.normalize("NFD", str(value).strip())
@@ -37,8 +42,84 @@ def get_connection() -> sqlite3.Connection:
     return conn
 
 
+def create_sync_snapshot_backup(conn: sqlite3.Connection, actor_name: str, notes: str) -> Optional[dict]:
+    paths = ensure_tec_directories()
+    db_path = get_db_path()
+    if not db_path.exists():
+        return None
+    stamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+    fname = f"tec_snapshot_{stamp}.zip"
+    zip_path = Path(paths["backups"]) / fname
+    with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
+        zf.write(db_path, "banco_de_dados/tec_estoque.db")
+        for folder in ("fotografias", "documentos", "planilhas", "inventarios", "relatorios", "configuracoes", "oficina_anexos", "certs"):
+            fdir = Path(paths["root"]) / folder
+            if fdir.exists():
+                for file in fdir.rglob("*"):
+                    if file.is_file():
+                        zf.write(file, f"{folder}/{file.relative_to(fdir)}")
+        manifest = {
+            "app": "ESTOQUE TEC. MOVIMENTAÇÃO",
+            "version": APP_VERSION,
+            "createdAt": datetime.now(timezone.utc).isoformat(),
+            "createdBy": actor_name,
+            "notes": notes,
+        }
+        zf.writestr("manifest.json", json.dumps(manifest, indent=2))
+    size = zip_path.stat().st_size
+    now = datetime.now(timezone.utc).isoformat()
+    try:
+        conn.execute(
+            "INSERT INTO backup_history (filename, rel_path, size_bytes, backup_type, created_by, created_at, notes) VALUES (?, ?, ?, 'PRE_MIGRACAO', ?, ?, ?)",
+            (fname, fname, size, actor_name, now, notes),
+        )
+    except Exception:
+        pass
+    return {"filename": fname, "sizeBytes": size, "createdAt": now}
+
+
+def record_audit_log(
+    conn: sqlite3.Connection,
+    module: str,
+    action: str,
+    summary: str,
+    user_name: str,
+    entity_rg: str = "",
+    entity_id: Any = "",
+    details: Any = None,
+    user_id: Optional[int] = None,
+) -> None:
+    try:
+        now = datetime.now(timezone.utc).isoformat()
+        conn.execute(
+            """
+            INSERT INTO audit_logs (module, action, entity_rg, entity_id, summary, details_json, user_id, user_name, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (module, action, str(entity_rg or ""), str(entity_id or ""), summary, json.dumps(details or {}), user_id, user_name or "Sistema", now),
+        )
+    except Exception:
+        pass
+
+
 def init_db() -> None:
+    db_path = get_db_path()
+    had_existing_db = db_path.exists() and db_path.stat().st_size > 4096
     conn = get_connection()
+
+    if had_existing_db:
+        try:
+            has_settings = conn.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='app_settings'").fetchone()
+            stored_ver = 0
+            if has_settings:
+                row = conn.execute("SELECT value_json FROM app_settings WHERE key = 'schema_version'").fetchone()
+                if row:
+                    stored_ver = int(json.loads(row[0]))
+            if stored_ver < CURRENT_SCHEMA_VERSION:
+                create_sync_snapshot_backup(conn, "Sistema (Pré-Migração)", f"Backup automático pré-migração v{stored_ver} -> v{CURRENT_SCHEMA_VERSION}")
+        except Exception:
+            pass
+
     conn.executescript(
         """
         CREATE TABLE IF NOT EXISTS users (
@@ -115,6 +196,19 @@ def init_db() -> None:
           id INTEGER PRIMARY KEY AUTOINCREMENT,
           equipment_rg TEXT NOT NULL,
           action_type TEXT NOT NULL,
+          summary TEXT NOT NULL,
+          details_json TEXT NOT NULL DEFAULT '{}',
+          user_id INTEGER,
+          user_name TEXT NOT NULL,
+          created_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS audit_logs (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          module TEXT NOT NULL,
+          action TEXT NOT NULL,
+          entity_rg TEXT NOT NULL DEFAULT '',
+          entity_id TEXT NOT NULL DEFAULT '',
           summary TEXT NOT NULL,
           details_json TEXT NOT NULL DEFAULT '{}',
           user_id INTEGER,
@@ -207,6 +301,24 @@ def init_db() -> None:
           scanned_by TEXT NOT NULL,
           scanned_at TEXT NOT NULL,
           resolved_action TEXT NOT NULL DEFAULT 'PENDENTE',
+          review_status TEXT NOT NULL DEFAULT 'CONFIRMADO',
+          duplicate_count INTEGER NOT NULL DEFAULT 0,
+          last_duplicate_at TEXT,
+          last_duplicate_by TEXT,
+          override_reason TEXT NOT NULL DEFAULT '',
+          FOREIGN KEY (inventory_id) REFERENCES inventories(id) ON DELETE CASCADE
+        );
+
+        CREATE TABLE IF NOT EXISTS inventory_duplicate_logs (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          inventory_id INTEGER NOT NULL,
+          rg TEXT NOT NULL,
+          first_scanned_by TEXT NOT NULL,
+          first_scanned_at TEXT NOT NULL,
+          attempted_by TEXT NOT NULL,
+          attempted_at TEXT NOT NULL,
+          was_overridden INTEGER NOT NULL DEFAULT 0,
+          override_reason TEXT NOT NULL DEFAULT '',
           FOREIGN KEY (inventory_id) REFERENCES inventories(id) ON DELETE CASCADE
         );
 
@@ -265,6 +377,18 @@ def init_db() -> None:
           notes TEXT NOT NULL DEFAULT ''
         );
 
+        CREATE TABLE IF NOT EXISTS system_updates (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          version TEXT NOT NULL,
+          package_name TEXT NOT NULL,
+          package_type TEXT NOT NULL,
+          status TEXT NOT NULL,
+          backup_filename TEXT NOT NULL DEFAULT '',
+          notes TEXT NOT NULL DEFAULT '',
+          applied_by TEXT NOT NULL,
+          applied_at TEXT NOT NULL
+        );
+
         CREATE TABLE IF NOT EXISTS oficina_state (
           key TEXT PRIMARY KEY,
           value_json TEXT NOT NULL,
@@ -280,6 +404,9 @@ def init_db() -> None:
           size_bytes INTEGER NOT NULL DEFAULT 0,
           rel_path TEXT NOT NULL,
           uploaded_at TEXT NOT NULL,
+          rg TEXT NOT NULL DEFAULT '',
+          uploaded_by TEXT NOT NULL DEFAULT 'Sistema',
+          created_at TEXT NOT NULL DEFAULT '',
           UNIQUE(order_id, slot)
         );
         """
@@ -315,6 +442,26 @@ def init_db() -> None:
         conn.execute("ALTER TABLE equipments ADD COLUMN tag_highlight INTEGER NOT NULL DEFAULT 0")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_equipments_tag_type ON equipments(tag_type)")
 
+    scan_cols = {r["name"] for r in conn.execute("PRAGMA table_info(inventory_scans)").fetchall()}
+    if "review_status" not in scan_cols:
+        conn.execute("ALTER TABLE inventory_scans ADD COLUMN review_status TEXT NOT NULL DEFAULT 'CONFIRMADO'")
+    if "duplicate_count" not in scan_cols:
+        conn.execute("ALTER TABLE inventory_scans ADD COLUMN duplicate_count INTEGER NOT NULL DEFAULT 0")
+    if "last_duplicate_at" not in scan_cols:
+        conn.execute("ALTER TABLE inventory_scans ADD COLUMN last_duplicate_at TEXT")
+    if "last_duplicate_by" not in scan_cols:
+        conn.execute("ALTER TABLE inventory_scans ADD COLUMN last_duplicate_by TEXT")
+    if "override_reason" not in scan_cols:
+        conn.execute("ALTER TABLE inventory_scans ADD COLUMN override_reason TEXT NOT NULL DEFAULT ''")
+
+    of_cols = {r["name"] for r in conn.execute("PRAGMA table_info(oficina_attachments)").fetchall()}
+    if "rg" not in of_cols:
+        conn.execute("ALTER TABLE oficina_attachments ADD COLUMN rg TEXT NOT NULL DEFAULT ''")
+    if "uploaded_by" not in of_cols:
+        conn.execute("ALTER TABLE oficina_attachments ADD COLUMN uploaded_by TEXT NOT NULL DEFAULT 'Sistema'")
+    if "created_at" not in of_cols:
+        conn.execute("ALTER TABLE oficina_attachments ADD COLUMN created_at TEXT NOT NULL DEFAULT ''")
+
     for pref in conn.execute("SELECT user_id, value_json FROM user_preferences WHERE pref_key = 'visible_columns'").fetchall():
         try:
             cols = json.loads(pref["value_json"])
@@ -332,6 +479,11 @@ def init_db() -> None:
             pass
 
     now = datetime.now(timezone.utc).isoformat()
+    conn.execute(
+        "INSERT INTO app_settings (key, value_json, updated_at) VALUES ('schema_version', ?, ?) ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at",
+        (json.dumps(CURRENT_SCHEMA_VERSION), now),
+    )
+
     if conn.execute("SELECT COUNT(*) FROM users").fetchone()[0] == 0:
         defaults = [
             ("admin", "Administrador TEC", hash_password("tec1234"), "ADMINISTRADOR"),
@@ -345,62 +497,33 @@ def init_db() -> None:
                 (uname, fname, phash, role, now, now),
             )
 
-    if conn.execute("SELECT COUNT(*) FROM app_settings").fetchone()[0] == 0:
+    default_settings = {
+        "company": {
+            "name": "REFRIMAXX - BRASÍLIA · Oficina TEC",
+            "cnpj": "",
+            "address": "",
+            "phone": "",
+            "logoDataUrl": "",
+        },
+        "theme": {
+            "mode": "light",
+            "primary": "#1E40AF",
+            "secondary": "#0F766E",
+            "background": "#F4F5F7",
+            "surface": "#FFFFFF",
+            "menuBg": "#FFFFFF",
+            "buttonBg": "#1E40AF",
+        },
+        "backup_config": {"autoDailyEnabled": True, "autoHour": "23:00", "retentionCount": 14, "lastAutoBackupDate": ""},
+        "alerts_config": {"maintenanceAlertDays": 7, "lowPartThreshold": 2},
+        "https_config": {"enabled": True, "port": 3443},
+        "current_version": APP_VERSION,
+    }
+    for k, v in default_settings.items():
         conn.execute(
-            "INSERT INTO app_settings VALUES (?, ?, ?)",
-            (
-                "company",
-                json.dumps(
-                    {
-                        "name": "REFRIMAXX - BRASÍLIA · Oficina TEC",
-                        "cnpj": "",
-                        "address": "",
-                        "phone": "",
-                        "logoDataUrl": "",
-                    }
-                ),
-                now,
-            ),
+            "INSERT OR IGNORE INTO app_settings (key, value_json, updated_at) VALUES (?, ?, ?)",
+            (k, json.dumps(v), now),
         )
-        conn.execute(
-            "INSERT INTO app_settings VALUES (?, ?, ?)",
-            (
-                "theme",
-                json.dumps(
-                    {
-                        "mode": "light",
-                        "primary": "#1E40AF",
-                        "secondary": "#0F766E",
-                        "background": "#F4F5F7",
-                        "surface": "#FFFFFF",
-                        "menuBg": "#FFFFFF",
-                        "buttonBg": "#1E40AF",
-                    }
-                ),
-                now,
-            ),
-        )
-        conn.execute(
-            "INSERT INTO app_settings VALUES (?, ?, ?)",
-            (
-                "backup_config",
-                json.dumps({"autoDailyEnabled": True, "autoHour": "23:00", "retentionCount": 14, "lastAutoBackupDate": ""}),
-                now,
-            ),
-        )
-    else:
-        comp_row = conn.execute("SELECT value_json FROM app_settings WHERE key = 'company'").fetchone()
-        if comp_row:
-            try:
-                comp_data = json.loads(comp_row[0])
-                if isinstance(comp_data, dict) and str(comp_data.get("address", "")).strip() == "Brasília / Gama - DF":
-                    comp_data["address"] = ""
-                    conn.execute(
-                        "UPDATE app_settings SET value_json = ?, updated_at = ? WHERE key = 'company'",
-                        (json.dumps(comp_data), now),
-                    )
-            except Exception:
-                pass
 
     if conn.execute("SELECT COUNT(*) FROM equipments").fetchone()[0] == 0:
         seed_file = get_bundled_resource_dir() / "server" / "seed_logsmart.json"
@@ -452,14 +575,10 @@ def init_db() -> None:
             ]:
                 conn.execute("INSERT OR IGNORE INTO catalogs (catalog_type, name, color) VALUES ('STATUS', ?, ?)", (st, col))
             for cd, col in [
-                ("Liberado", "#15803D"),
-                ("Em manutenção", "#D97706"),
-                ("Retrabalhado", "#0369A1"),
-                ("Retido Hub", "#7C3AED"),
-                ("Descarte", "#475569"),
-                ("Bloqueado", "#DC2626"),
-                ("Novo", "#059669"),
-                ("Sucata", "#334155"),
+                ("Liberado", "#15803D"), ("Em manutenção", "#D97706"),
+                ("Retrabalhado", "#0369A1"), ("Retido Hub", "#7C3AED"),
+                ("Descarte", "#475569"), ("Bloqueado", "#DC2626"),
+                ("Novo", "#059669"), ("Sucata", "#334155"),
             ]:
                 conn.execute("INSERT OR IGNORE INTO catalogs (catalog_type, name, color) VALUES ('CONDICAO', ?, ?)", (cd, col))
 
@@ -490,12 +609,41 @@ def sync_equipment_catalogs(conn: sqlite3.Connection) -> None:
                 (name, color),
             )
 
+    if conn.execute("SELECT COUNT(*) FROM catalogs WHERE catalog_type = 'MARCACAO_ESTOQUE'").fetchone()[0] == 0:
+        for idx, (name, color) in enumerate([
+            ("Equipamento em Observação", "#D97706"),
+            ("Equipamento para Retrabalho", "#C2410C"),
+            ("Aguardando Avaliação", "#0284C7"),
+            ("Equipamento Prioritário", "#DC2626"),
+            ("Possível Divergência", "#9333EA"),
+            ("Verificar com Gestor", "#2563EB"),
+        ]):
+            conn.execute(
+                "INSERT OR IGNORE INTO catalogs (catalog_type, name, color, metadata_json, sort_order, is_active) VALUES ('MARCACAO_ESTOQUE', ?, ?, '{}', ?, 1)",
+                (name, color, idx + 1),
+            )
+
+    if conn.execute("SELECT COUNT(*) FROM catalogs WHERE catalog_type = 'OFICINA_SITUACAO'").fetchone()[0] == 0:
+        for idx, (name, color) in enumerate([
+            ("Aguardando Avaliação", "#0284C7"),
+            ("Em Manutenção", "#D97706"),
+            ("Aguardando Peça", "#C2410C"),
+            ("Em Testes", "#7C3AED"),
+            ("Liberado / Pronto", "#15803D"),
+            ("Sem Conserto / Sucata", "#DC2626"),
+        ]):
+            conn.execute(
+                "INSERT OR IGNORE INTO catalogs (catalog_type, name, color, metadata_json, sort_order, is_active) VALUES ('OFICINA_SITUACAO', ?, ?, '{}', ?, 1)",
+                (name, color, idx + 1),
+            )
+
     pairs = [
         ("condicao", "CONDICAO", "#475569"),
         ("status", "STATUS", "#475569"),
         ("cdd", "CDD", "#1E40AF"),
         ("logomarca", "MARCA", "#334155"),
         ("modelo", "MODELO", "#475569"),
+        ("tag_type", "MARCACAO_ESTOQUE", "#D97706"),
     ]
     for col, ctype, color in pairs:
         rows = conn.execute(
@@ -512,4 +660,3 @@ def sync_equipment_catalogs(conn: sqlite3.Connection) -> None:
                     "INSERT OR IGNORE INTO catalogs (catalog_type, name, color, metadata_json, sort_order, is_active) VALUES (?, ?, ?, '{}', 99, 1)",
                     (ctype, val, color),
                 )
-

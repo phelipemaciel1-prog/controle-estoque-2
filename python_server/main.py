@@ -29,8 +29,20 @@ from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 
 from auth import ALL_PERMISSIONS, ROLE_DEFAULT_PERMISSIONS, generate_token, hash_password, resolve_permissions, verify_password
-from database import ALL_EQUIPMENT_COLUMNS, DEFAULT_USER_COLUMNS, get_connection, get_db_path, init_db, sync_equipment_catalogs
-from paths import ensure_tec_directories, get_app_base_dir, get_bundled_resource_dir, get_tec_paths
+from database import (
+    APP_VERSION,
+    ALL_EQUIPMENT_COLUMNS,
+    DEFAULT_USER_COLUMNS,
+    create_sync_snapshot_backup,
+    get_connection,
+    get_db_path,
+    init_db,
+    norm_pt_sql,
+    record_audit_log,
+    sync_equipment_catalogs,
+)
+from https_cert import ensure_local_https_certificate, get_lan_ipv4_addresses
+from paths import ensure_tec_directories, get_app_base_dir, get_bundled_resource_dir, get_tec_paths, resolve_safe_subpath
 
 import argparse
 
@@ -345,8 +357,43 @@ def list_equipments(
         offset = (max(1, page) - 1) * pageSize
         rows = [dict(r) for r in conn.execute(f"{base_sql} LIMIT ? OFFSET ?", [*params, pageSize, offset]).fetchall()]
 
-    status_counts = [dict(r) for r in conn.execute("SELECT status, COUNT(*) as count FROM equipments WHERE is_active = 1 GROUP BY status ORDER BY count DESC").fetchall()]
-    cdd_counts = [dict(r) for r in conn.execute("SELECT cdd, COUNT(*) as count FROM equipments WHERE is_active = 1 GROUP BY cdd ORDER BY cdd ASC").fetchall()]
+    non_status_where = ["e.is_active = 1"]
+    non_status_params: List[Any] = []
+    if q.strip():
+        like = f"%{norm_pt_sql(q.strip())}%"
+        non_status_where.append("(NORM_PT(e.rg) LIKE ? OR NORM_PT(e.etiqueta) LIKE ? OR NORM_PT(e.modelo) LIKE ? OR NORM_PT(e.logomarca) LIKE ? OR NORM_PT(e.patrimonio) LIKE ? OR NORM_PT(e.descricao) LIKE ? OR NORM_PT(e.nf) LIKE ? OR NORM_PT(e.os) LIKE ? OR NORM_PT(e.hu) LIKE ? OR NORM_PT(e.tag_comment) LIKE ?)")
+        non_status_params.extend([like] * 10)
+    if cdd and cdd != "TODOS":
+        non_status_where.append("NORM_PT(e.cdd) = NORM_PT(?)")
+        non_status_params.append(cdd)
+    if condicao and condicao != "TODOS":
+        if condicao == "SEM_CONDICAO":
+            non_status_where.append("TRIM(COALESCE(e.condicao, '')) = ''")
+        else:
+            non_status_where.append("NORM_PT(e.condicao) = NORM_PT(?)")
+            non_status_params.append(condicao)
+    if logomarca and logomarca != "TODOS":
+        non_status_where.append("NORM_PT(e.logomarca) = NORM_PT(?)")
+        non_status_params.append(logomarca)
+    if tagFilter and tagFilter != "TODOS":
+        if tagFilter == "MARCADOS":
+            non_status_where.append("TRIM(COALESCE(e.tag_type, '')) != ''")
+        elif tagFilter == "SEM_MARCACAO":
+            non_status_where.append("TRIM(COALESCE(e.tag_type, '')) = ''")
+        else:
+            non_status_where.append("e.tag_type = ?")
+            non_status_params.append(tagFilter)
+    if scrapOnly in ("1", "true"):
+        non_status_where.append("(NORM_PT(e.status) LIKE '%descart%' OR NORM_PT(e.status) LIKE '%sucat%' OR NORM_PT(e.condicao) LIKE '%sucat%')")
+    if pendingFiscalOnly in ("1", "true"):
+        non_status_where.append(
+            "(NOT EXISTS (SELECT 1 FROM fiscal_records f1 WHERE f1.equipment_rg = e.rg AND f1.nf_type='RETORNO' AND f1.status IN ('Conferida','Documento anexado','Emitida','Não se aplica')) OR NOT EXISTS (SELECT 1 FROM fiscal_records f2 WHERE f2.equipment_rg = e.rg AND f2.nf_type='ARMAZENAGEM' AND f2.status IN ('Conferida','Documento anexado','Emitida','Não se aplica')))"
+        )
+
+    non_status_sql = " AND ".join(non_status_where)
+    status_counts = [dict(r) for r in conn.execute(f"SELECT e.status, COUNT(*) as count FROM equipments e WHERE {non_status_sql} GROUP BY e.status ORDER BY count DESC", non_status_params).fetchall()]
+    cdd_counts = [dict(r) for r in conn.execute(f"SELECT e.cdd, COUNT(*) as count FROM equipments e WHERE {non_status_sql} GROUP BY e.cdd ORDER BY e.cdd ASC", non_status_params).fetchall()]
+    filtered_total = conn.execute(f"SELECT COUNT(*) FROM equipments e WHERE {non_status_sql}", non_status_params).fetchone()[0]
     total_active = conn.execute("SELECT COUNT(*) FROM equipments WHERE is_active = 1").fetchone()[0]
     conn.close()
 
@@ -356,12 +403,17 @@ def list_equipments(
         "page": page,
         "pageSize": pageSize,
         "totalPages": max(1, (total + pageSize - 1) // pageSize),
-        "summary": {"totalActive": total_active, "statusCounts": status_counts, "cddCounts": cdd_counts},
+        "summary": {
+            "totalActive": total_active,
+            "filteredTotal": filtered_total,
+            "statusCounts": status_counts,
+            "cddCounts": cdd_counts,
+        },
     }
 
 
 @app.post("/api/equipments", status_code=201)
-async def create_equipment(payload: Dict[str, Any], user: Dict[str, Any] = Depends(require_perm("edit_stock"))):
+async def create_equipment(payload: Dict[str, Any], user: Dict[str, Any] = Depends(require_any_perm(["create_stock", "edit_stock"]))):
     rg = str(payload.get("rg", "")).strip()
     if not rg:
         raise HTTPException(status_code=400, detail="RG é obrigatório.")
@@ -382,26 +434,104 @@ async def create_equipment(payload: Dict[str, Any], user: Dict[str, Any] = Depen
             (rg, payload.get("cdd", ""), payload.get("logomarca", ""), payload.get("modelo", ""), payload.get("etiqueta", ""), payload.get("status", "Disponível"), payload.get("condicao", ""), payload.get("descricao", ""), payload.get("voltagem", ""), payload.get("cliente_nacional", "Não"), payload.get("canal", "Off"), payload.get("conectividade", "Não"), now, now, user["full_name"]),
         )
     conn.execute("INSERT INTO movement_logs (equipment_rg, action_type, summary, user_id, user_name, created_at) VALUES (?, 'CADASTRO_MANUAL', 'Equipamento cadastrado no TEC', ?, ?, ?)", (rg, user["id"], user["full_name"], now))
+    record_audit_log(conn, "ESTOQUE", "CADASTRO_EQUIPAMENTO", f"Equipamento RG {rg} cadastrado ({payload.get('modelo', '')})", user["full_name"], entity_rg=rg, user_id=user["id"])
     conn.commit()
     conn.close()
     await ws_manager.broadcast("equipments", "create", rg, user["full_name"])
     return {"rg": rg}
 
 
+def _get_unified_rg_data(conn: sqlite3.Connection, rg: str) -> Dict[str, Any]:
+    eq = conn.execute("SELECT * FROM equipments WHERE rg = ?", (rg,)).fetchone()
+    obs = [dict(r) for r in conn.execute("SELECT * FROM observations WHERE equipment_rg = ? ORDER BY created_at DESC", (rg,)).fetchall()]
+    movs = [dict(r) for r in conn.execute("SELECT * FROM movement_logs WHERE equipment_rg = ? ORDER BY created_at DESC LIMIT 100", (rg,)).fetchall()]
+    atts = [dict(r) for r in conn.execute("SELECT * FROM attachments WHERE equipment_rg = ? ORDER BY created_at DESC", (rg,)).fetchall()]
+    fis = [dict(r) for r in conn.execute("SELECT * FROM fiscal_records WHERE equipment_rg = ? ORDER BY nf_type ASC, created_at DESC", (rg,)).fetchall()]
+    inv_hist = [
+        dict(r)
+        for r in conn.execute(
+            "SELECT s.*, i.code as inventory_code, i.title as inventory_title, i.inventory_type FROM inventory_scans s JOIN inventories i ON i.id = s.inventory_id WHERE s.rg = ? ORDER BY s.scanned_at DESC",
+            (rg,),
+        ).fetchall()
+    ]
+    exits = [dict(r) for r in conn.execute("SELECT * FROM exit_history WHERE equipment_rg = ? ORDER BY created_at DESC", (rg,)).fetchall()]
+
+    oficina_orders: List[Dict[str, Any]] = []
+    ord_row = conn.execute("SELECT value_json FROM oficina_state WHERE key = 'orders'").fetchone()
+    if ord_row:
+        try:
+            parsed = json.loads(ord_row["value_json"])
+            if isinstance(parsed, list):
+                target_norm = re.sub(r"[^a-zA-Z0-9]", "", rg).upper()
+                for o in parsed:
+                    if isinstance(o, dict):
+                        o_rg = str(o.get("rg") or "").strip()
+                        o_norm = re.sub(r"[^a-zA-Z0-9]", "", o_rg).upper()
+                        if o_rg == rg or (target_norm and o_norm == target_norm):
+                            oficina_orders.append(o)
+        except Exception:
+            pass
+
+    order_ids = [str(o.get("id") or "") for o in oficina_orders if o.get("id")]
+    if order_ids:
+        ph = ",".join("?" for _ in order_ids)
+        of_atts = [
+            dict(r)
+            for r in conn.execute(
+                f"SELECT order_id, slot, file_name, mime_type, size_bytes, uploaded_at, rg, uploaded_by FROM oficina_attachments WHERE order_id IN ({ph}) OR rg = ? ORDER BY uploaded_at DESC",
+                (*order_ids, rg),
+            ).fetchall()
+        ]
+    else:
+        of_atts = [
+            dict(r)
+            for r in conn.execute(
+                "SELECT order_id, slot, file_name, mime_type, size_bytes, uploaded_at, rg, uploaded_by FROM oficina_attachments WHERE rg = ? ORDER BY uploaded_at DESC",
+                (rg,),
+            ).fetchall()
+        ]
+
+    return {
+        "equipment": dict(eq) if eq else None,
+        "observations": obs,
+        "movements": movs,
+        "attachments": atts,
+        "fiscalRecords": fis,
+        "inventoryHistory": inv_hist,
+        "exits": exits,
+        "oficinaOrders": oficina_orders,
+        "oficinaAttachments": of_atts,
+    }
+
+
+@app.get("/api/equipments/{rg}/unified")
+def get_equipment_unified(rg: str, _user: Dict[str, Any] = Depends(require_any_perm(["view_stock", "view_oficina"]))):
+    decoded = urllib.parse.unquote(rg).strip()
+    conn = get_connection()
+    data = _get_unified_rg_data(conn, decoded)
+    conn.close()
+    if not data["equipment"] and not data["oficinaOrders"]:
+        raise HTTPException(status_code=404, detail=f"Nenhum registro encontrado para o RG {decoded}.")
+    return data
+
+
 @app.get("/api/equipments/{rg:path}")
 def get_equipment(rg: str, _user: Dict[str, Any] = Depends(require_perm("view_stock"))):
     decoded = urllib.parse.unquote(rg)
-    conn = get_connection()
-    eq = conn.execute("SELECT * FROM equipments WHERE rg = ?", (decoded,)).fetchone()
-    if not eq:
+    if decoded.endswith("/unified"):
+        decoded_rg = decoded[: -len("/unified")]
+        conn = get_connection()
+        data = _get_unified_rg_data(conn, decoded_rg)
         conn.close()
-        raise HTTPException(status_code=404, detail="Equipamento não encontrado.")
-    obs = [dict(r) for r in conn.execute("SELECT * FROM observations WHERE equipment_rg = ? ORDER BY created_at DESC", (decoded,)).fetchall()]
-    movs = [dict(r) for r in conn.execute("SELECT * FROM movement_logs WHERE equipment_rg = ? ORDER BY created_at DESC LIMIT 100", (decoded,)).fetchall()]
-    atts = [dict(r) for r in conn.execute("SELECT * FROM attachments WHERE equipment_rg = ? ORDER BY created_at DESC", (decoded,)).fetchall()]
-    fis = [dict(r) for r in conn.execute("SELECT * FROM fiscal_records WHERE equipment_rg = ? ORDER BY nf_type ASC, created_at DESC", (decoded,)).fetchall()]
+        if not data["equipment"] and not data["oficinaOrders"]:
+            raise HTTPException(status_code=404, detail=f"Nenhum registro encontrado para o RG {decoded_rg}.")
+        return data
+    conn = get_connection()
+    data = _get_unified_rg_data(conn, decoded)
     conn.close()
-    return {"equipment": dict(eq), "observations": obs, "movements": movs, "attachments": atts, "fiscalRecords": fis}
+    if not data["equipment"]:
+        raise HTTPException(status_code=404, detail="Equipamento não encontrado.")
+    return data
 
 
 @app.put("/api/equipments/{rg:path}")
@@ -488,7 +618,7 @@ async def batch_mark(payload: Dict[str, Any], user: Dict[str, Any] = Depends(req
 
 
 @app.post("/api/equipments/batch-delete")
-async def batch_delete(payload: Dict[str, Any], user: Dict[str, Any] = Depends(require_any_perm(["edit_stock", "batch_edit"]))):
+async def batch_delete(payload: Dict[str, Any], user: Dict[str, Any] = Depends(require_any_perm(["delete_stock", "edit_stock", "batch_edit"]))):
     rgs = payload.get("rgs") or []
     if not rgs:
         raise HTTPException(status_code=400, detail="Selecione ao menos um equipamento para excluir.")
@@ -503,6 +633,7 @@ async def batch_delete(payload: Dict[str, Any], user: Dict[str, Any] = Depends(r
                 "INSERT INTO movement_logs (equipment_rg, action_type, summary, details_json, user_id, user_name, created_at) VALUES (?, 'EXCLUSAO_LOTE', 'Equipamento excluído diretamente pelo painel de estoque', '{}', ?, ?, ?)",
                 (rg, user["id"], user["full_name"], now),
             )
+    record_audit_log(conn, "ESTOQUE", "EXCLUSAO_LOTE", f"{deleted_count} equipamento(s) excluído(s) do estoque", user["full_name"], details={"rgs": rgs}, user_id=user["id"])
     conn.commit()
     conn.close()
     await ws_manager.broadcast("equipments", "batch_delete", deleted_count, user["full_name"])
@@ -891,6 +1022,10 @@ async def upload_import(file: UploadFile = File(...), user: Dict[str, Any] = Dep
         raise HTTPException(status_code=400, detail="Nenhum registro com coluna RG válida foi encontrado na planilha.")
 
     conn = get_connection()
+    try:
+        create_sync_snapshot_backup(conn, user["full_name"], f"Backup automático pré-importação Log Smart ({file.filename})")
+    except Exception:
+        pass
     max_v = conn.execute("SELECT COALESCE(MAX(version_number), 0) FROM import_versions").fetchone()[0]
     next_v = max_v + 1
     now = datetime.now(timezone.utc).isoformat()
@@ -964,6 +1099,7 @@ async def upload_import(file: UploadFile = File(...), user: Dict[str, Any] = Dep
             "INSERT INTO import_diffs (version_id, rg, diff_type, changed_fields_json, previous_data_json, new_data_json, resolution) VALUES (?, ?, ?, ?, ?, ?, 'PENDENTE')",
             (ver_id, rg, dt, cf, pd, nd),
         )
+    record_audit_log(conn, "IMPORTACAO", "UPLOAD_LOGSMART", f"Importação v{next_v} ({file.filename}) enviada", user["full_name"], entity_id=ver_id, details=summary, user_id=user["id"])
     conn.commit()
     conn.close()
     await ws_manager.broadcast("imports", "upload", ver_id, user["full_name"])
@@ -1151,6 +1287,48 @@ async def create_inventory(payload: Dict[str, Any], user: Dict[str, Any] = Depen
     return {"id": inv_id, "code": code}
 
 
+def _parse_scanned_code_input(raw_code: str) -> str:
+    trimmed = str(raw_code or "").strip()
+    if not trimmed:
+        return ""
+    m = re.search(r"(?:^|\n|\r)\s*RG\s*[:=-]\s*([^\n\r]+)", trimmed, flags=re.IGNORECASE)
+    if m and m.group(1):
+        val = m.group(1).strip()
+        if val and val != "-":
+            return val
+    return trimmed
+
+
+def _find_closest_equipments_by_rg(conn: sqlite3.Connection, code: str) -> List[Dict[str, Any]]:
+    clean_digits = re.sub(r"[^a-zA-Z0-9]", "", code).upper()
+    if len(clean_digits) < 3:
+        return []
+    rows = conn.execute("SELECT rg, cdd, logomarca, modelo, etiqueta, status, condicao FROM equipments WHERE is_active = 1").fetchall()
+    scored = []
+    for r in rows:
+        r_dict = dict(r)
+        r_rg = re.sub(r"[^a-zA-Z0-9]", "", str(r_dict.get("rg") or "")).upper()
+        r_etiq = re.sub(r"[^a-zA-Z0-9]", "", str(r_dict.get("etiqueta") or "")).upper()
+        score = 0
+        if r_rg == clean_digits or r_etiq == clean_digits:
+            score = 100
+        elif clean_digits in r_rg or (r_rg and r_rg in clean_digits):
+            score = 80
+        elif len(clean_digits) >= 4 and r_rg.endswith(clean_digits[-5:]):
+            score = 70
+        elif len(clean_digits) >= 4 and clean_digits in r_etiq:
+            score = 65
+        else:
+            min_len = min(len(r_rg), len(clean_digits))
+            common = sum(1 for i in range(min_len) if r_rg[i] == clean_digits[i])
+            if common >= max(4, min_len - 2):
+                score = 45 + common
+        if score >= 45:
+            scored.append((score, r_dict))
+    scored.sort(key=lambda x: x[0], reverse=True)
+    return [item[1] for item in scored[:6]]
+
+
 @app.get("/api/inventories/{inv_id}")
 def get_inventory(inv_id: int, _user: Dict[str, Any] = Depends(require_perm("view_stock"))):
     conn = get_connection()
@@ -1166,16 +1344,28 @@ def get_inventory(inv_id: int, _user: Dict[str, Any] = Depends(require_perm("vie
             () if cdd == "TODOS" else (cdd,),
         ).fetchall()
     ]
-    scans = [dict(r) for r in conn.execute("SELECT * FROM inventory_scans WHERE inventory_id = ? ORDER BY scanned_at DESC", (inv_id,)).fetchall()]
+    scans = [dict(r) for r in conn.execute("SELECT * FROM inventory_scans WHERE inventory_id = ? ORDER BY scanned_at DESC, id DESC", (inv_id,)).fetchall()]
+    duplicate_logs = [dict(r) for r in conn.execute("SELECT * FROM inventory_duplicate_logs WHERE inventory_id = ? ORDER BY attempted_at DESC, id DESC", (inv_id,)).fetchall()]
     conn.close()
-    scanned_rgs = {s["rg"] for s in scans}
+    confirmed = [s for s in scans if s.get("review_status") not in ("PARA_CONFERIR", "DESCARTADO")]
+    review_queue = [s for s in scans if s.get("review_status") == "PARA_CONFERIR"]
+    scanned_rgs = {s["rg"] for s in confirmed}
     missing = [e for e in expected if e["rg"] not in scanned_rgs]
     found = [e for e in expected if e["rg"] in scanned_rgs]
-    unreg = [s for s in scans if s["scan_status"] == "NAO_CADASTRADO"]
+    unreg = [s for s in confirmed if s["scan_status"] == "NAO_CADASTRADO"]
     return {
         "inventory": dict(inv),
-        "stats": {"expected": len(expected), "found": len(found), "missing": len(missing), "unregistered": len(unreg), "duplicates": 0},
-        "scans": scans,
+        "stats": {
+            "expected": len(expected),
+            "found": len(found),
+            "missing": len(missing),
+            "unregistered": len(unreg),
+            "pendingReview": len(review_queue),
+            "duplicates": len(duplicate_logs),
+        },
+        "scans": confirmed,
+        "reviewQueue": review_queue,
+        "duplicateLogs": duplicate_logs,
         "missingEquipments": missing,
         "foundEquipments": found,
         "unregisteredScans": unreg,
@@ -1185,7 +1375,14 @@ def get_inventory(inv_id: int, _user: Dict[str, Any] = Depends(require_perm("vie
 @app.put("/api/inventories/{inv_id}/status")
 async def update_inv_status(inv_id: int, payload: Dict[str, Any], user: Dict[str, Any] = Depends(require_perm("run_inventory"))):
     conn = get_connection()
-    conn.execute("UPDATE inventories SET status = ? WHERE id = ?", (payload["status"], inv_id))
+    now = datetime.now(timezone.utc).isoformat()
+    st = payload["status"]
+    if st == "PAUSADO":
+        conn.execute("UPDATE inventories SET status = ?, paused_at = ? WHERE id = ?", (st, now, inv_id))
+    elif st == "CONCLUIDO":
+        conn.execute("UPDATE inventories SET status = ?, closed_at = ? WHERE id = ?", (st, now, inv_id))
+    else:
+        conn.execute("UPDATE inventories SET status = ? WHERE id = ?", (st, inv_id))
     conn.commit()
     conn.close()
     await ws_manager.broadcast("inventories", "status", inv_id, user["full_name"])
@@ -1194,24 +1391,138 @@ async def update_inv_status(inv_id: int, payload: Dict[str, Any], user: Dict[str
 
 @app.post("/api/inventories/{inv_id}/scan", status_code=201)
 async def scan_inventory(inv_id: int, payload: Dict[str, Any], user: Dict[str, Any] = Depends(require_perm("run_inventory"))):
-    code = str(payload.get("rg", "")).strip()
+    clean_code = _parse_scanned_code_input(str(payload.get("rg", "")))
+    if not clean_code:
+        raise HTTPException(status_code=400, detail="Informe o RG ou código de etiqueta lido.")
     conn = get_connection()
-    eq = conn.execute("SELECT * FROM equipments WHERE is_active = 1 AND (rg = ? OR etiqueta = ?)", (code, code)).fetchone()
-    resolved_rg = eq["rg"] if eq else code
-    dup = conn.execute("SELECT * FROM inventory_scans WHERE inventory_id = ? AND rg = ?", (inv_id, resolved_rg)).fetchone()
-    if dup:
+    inv = conn.execute("SELECT * FROM inventories WHERE id = ?", (inv_id,)).fetchone()
+    if not inv:
         conn.close()
-        raise HTTPException(status_code=409, detail=f"RG {resolved_rg} já bipado por {dup['scanned_by']}.")
-    scan_status = "ENCONTRADO" if eq else "NAO_CADASTRADO"
+        raise HTTPException(status_code=404, detail="Sessão de inventário não encontrada.")
+    if inv["status"] != "ABERTO":
+        conn.close()
+        raise HTTPException(status_code=400, detail=f"Inventário está em status {inv['status']}. Reabra para continuar bipando.")
+
+    norm_clean = re.sub(r"[^a-zA-Z0-9]", "", clean_code).upper()
+    eq = conn.execute("SELECT * FROM equipments WHERE is_active = 1 AND (rg = ? OR etiqueta = ?)", (clean_code, clean_code)).fetchone()
+    if not eq and len(norm_clean) >= 4:
+        eq = conn.execute(
+            "SELECT * FROM equipments WHERE is_active = 1 AND (REPLACE(UPPER(rg), '-', '') = ? OR REPLACE(UPPER(etiqueta), '-', '') = ?)",
+            (norm_clean, norm_clean),
+        ).fetchone()
+
+    allow_unreg = bool(payload.get("allowUnregistered"))
+    review_only = bool(payload.get("reviewOnly"))
+    if not eq and not allow_unreg and not review_only:
+        closest = _find_closest_equipments_by_rg(conn, clean_code)
+        conn.close()
+        return JSONResponse(
+            status_code=404,
+            content={
+                "notFound": True,
+                "scannedCode": clean_code,
+                "error": f'RG/Etiqueta "{clean_code}" não encontrado no cadastro do Estoque.',
+                "closestMatches": closest,
+            },
+        )
+
+    resolved_rg = str(eq["rg"]) if eq else clean_code
     now = datetime.now(timezone.utc).isoformat()
-    cur = conn.execute(
-        "INSERT INTO inventory_scans (inventory_id, rg, scan_status, read_method, found_cdd, scanned_by, scanned_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
-        (inv_id, resolved_rg, scan_status, payload.get("read_method", "MANUAL"), eq["cdd"] if eq else "", user["full_name"], now),
+    dup = conn.execute(
+        "SELECT * FROM inventory_scans WHERE inventory_id = ? AND rg = ? AND review_status NOT IN ('DESCARTADO')",
+        (inv_id, resolved_rg),
+    ).fetchone()
+    if dup:
+        can_override = user["role"] in ("ADMINISTRADOR", "SUPERVISOR") or "approve_inventory" in user["permissions"]
+        override_dup = bool(payload.get("overrideDuplicate"))
+        override_reason = str(payload.get("overrideReason") or "").strip()
+        if not override_dup or not can_override:
+            conn.execute(
+                "INSERT INTO inventory_duplicate_logs (inventory_id, rg, first_scanned_by, first_scanned_at, attempted_by, attempted_at, was_overridden, override_reason) VALUES (?, ?, ?, ?, ?, ?, 0, '')",
+                (inv_id, resolved_rg, dup["scanned_by"], dup["scanned_at"], user["full_name"], now),
+            )
+            conn.execute(
+                "UPDATE inventory_scans SET duplicate_count = COALESCE(duplicate_count, 0) + 1, last_duplicate_at = ?, last_duplicate_by = ? WHERE id = ?",
+                (now, user["full_name"], dup["id"]),
+            )
+            conn.commit()
+            conn.close()
+            await ws_manager.broadcast("inventories", "duplicate_attempt", inv_id, user["full_name"])
+            return JSONResponse(
+                status_code=409,
+                content={
+                    "duplicate": True,
+                    "canOverride": can_override,
+                    "error": f"DUPLICIDADE BLOQUEADA: RG {resolved_rg} já foi bipado por {dup['scanned_by']}.",
+                    "existingScan": dict(dup),
+                    "equipment": dict(eq) if eq else None,
+                },
+            )
+        if not override_reason:
+            conn.close()
+            raise HTTPException(status_code=400, detail="Informe a justificativa para liberar a releitura autorizada.")
+        conn.execute(
+            "INSERT INTO inventory_duplicate_logs (inventory_id, rg, first_scanned_by, first_scanned_at, attempted_by, attempted_at, was_overridden, override_reason) VALUES (?, ?, ?, ?, ?, ?, 1, ?)",
+            (inv_id, resolved_rg, dup["scanned_by"], dup["scanned_at"], user["full_name"], now, override_reason),
+        )
+        merged_notes = " | ".join(x for x in [str(dup["notes"] or ""), f"Releitura autorizada: {override_reason}"] if x)
+        conn.execute(
+            "UPDATE inventory_scans SET duplicate_count = COALESCE(duplicate_count, 0) + 1, last_duplicate_at = ?, last_duplicate_by = ?, override_reason = ?, notes = ? WHERE id = ?",
+            (now, user["full_name"], override_reason, merged_notes, dup["id"]),
+        )
+        record_audit_log(conn, "INVENTARIO", "DUPLICIDADE_AUTORIZADA", f"Releitura autorizada ({override_reason})", user["full_name"], entity_rg=resolved_rg, entity_id=inv_id, user_id=user["id"])
+        conn.commit()
+        conn.close()
+        await ws_manager.broadcast("inventories", "scan", inv_id, user["full_name"])
+        return {"scanId": dup["id"], "rg": resolved_rg, "scanStatus": dup["scan_status"], "overriddenDuplicate": True, "equipment": dict(eq) if eq else None}
+
+    scan_status = (
+        ("DIVERGENTE" if inv["cdd_filter"] != "TODOS" and str(eq["cdd"]) != str(inv["cdd_filter"]) else "ENCONTRADO")
+        if eq
+        else "NAO_CADASTRADO"
     )
+    review_status = "PARA_CONFERIR" if review_only else ("CONFIRMADO" if eq else "NAO_CADASTRADO_CONFIRMADO")
+    read_method = str(payload.get("read_method") or "MANUAL")
+    cur = conn.execute(
+        "INSERT INTO inventory_scans (inventory_id, rg, scan_status, read_method, found_cdd, notes, scanned_by, scanned_at, resolved_action, review_status) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'PENDENTE', ?)",
+        (inv_id, resolved_rg, scan_status, read_method, payload.get("found_cdd") or (eq["cdd"] if eq else ""), str(payload.get("notes") or "").strip(), user["full_name"], now, review_status),
+    )
+    record_audit_log(conn, "INVENTARIO", "LEITURA_PARA_CONFERIR" if review_status == "PARA_CONFERIR" else "LEITURA_INVENTARIO", f'Leitura "{resolved_rg}" ({scan_status} / {review_status})', user["full_name"], entity_rg=resolved_rg, entity_id=inv_id, user_id=user["id"])
     conn.commit()
+    scan_id = cur.lastrowid
     conn.close()
     await ws_manager.broadcast("inventories", "scan", inv_id, user["full_name"])
-    return {"scanId": cur.lastrowid, "rg": resolved_rg, "scanStatus": scan_status}
+    return {"scanId": scan_id, "rg": resolved_rg, "scanStatus": scan_status, "reviewStatus": review_status, "equipment": dict(eq) if eq else None}
+
+
+@app.put("/api/inventories/{inv_id}/review/{scan_id}")
+async def review_inventory_scan(inv_id: int, scan_id: int, payload: Dict[str, Any], user: Dict[str, Any] = Depends(require_perm("run_inventory"))):
+    action = str(payload.get("action") or "")
+    target_rg = str(payload.get("targetRg") or "").strip()
+    notes = str(payload.get("notes") or "")
+    conn = get_connection()
+    scan = conn.execute("SELECT * FROM inventory_scans WHERE id = ? AND inventory_id = ?", (scan_id, inv_id)).fetchone()
+    if not scan:
+        conn.close()
+        raise HTTPException(status_code=404, detail="Leitura em revisão não encontrada.")
+    if action == "DESCARTAR":
+        conn.execute("UPDATE inventory_scans SET review_status = 'DESCARTADO', resolved_action = 'DESCARTADO', notes = ? WHERE id = ?", (notes or scan["notes"], scan_id))
+    elif action == "CONFIRMAR_NAO_CADASTRADO":
+        conn.execute("UPDATE inventory_scans SET review_status = 'NAO_CADASTRADO_CONFIRMADO', scan_status = 'NAO_CADASTRADO', notes = ? WHERE id = ?", (notes or scan["notes"], scan_id))
+    elif action == "VINCULAR_RG":
+        eq = conn.execute("SELECT * FROM equipments WHERE is_active = 1 AND rg = ?", (target_rg,)).fetchone()
+        if not eq:
+            conn.close()
+            raise HTTPException(status_code=404, detail=f"RG {target_rg} não encontrado no estoque.")
+        dup = conn.execute("SELECT id FROM inventory_scans WHERE inventory_id = ? AND rg = ? AND id != ? AND review_status NOT IN ('DESCARTADO')", (inv_id, eq["rg"], scan_id)).fetchone()
+        if dup:
+            conn.close()
+            raise HTTPException(status_code=409, detail=f"O RG {eq['rg']} já foi contado neste inventário.")
+        conn.execute("UPDATE inventory_scans SET rg = ?, scan_status = 'ENCONTRADO', found_cdd = ?, review_status = 'CONFIRMADO', notes = ? WHERE id = ?", (eq["rg"], eq["cdd"], notes or scan["notes"], scan_id))
+    conn.commit()
+    conn.close()
+    await ws_manager.broadcast("inventories", "review", inv_id, user["full_name"])
+    return {"ok": True}
 
 
 @app.post("/api/inventories/{inv_id}/apply-conference")
@@ -1226,11 +1537,19 @@ async def apply_inv_conference(inv_id: int, user: Dict[str, Any] = Depends(requi
 
 
 @app.get("/api/scanner/lookup")
-def scanner_lookup(code: str = "", _user: Dict[str, Any] = Depends(require_perm("view_stock"))):
+def scanner_lookup(code: str = "", _user: Dict[str, Any] = Depends(require_any_perm(["view_stock", "view_oficina"]))):
+    parsed = _parse_scanned_code_input(code)
     conn = get_connection()
-    eq = conn.execute("SELECT * FROM equipments WHERE is_active = 1 AND (rg = ? OR etiqueta = ?)", (code.strip(), code.strip())).fetchone()
+    norm_code = re.sub(r"[^a-zA-Z0-9]", "", parsed).upper()
+    eq = conn.execute("SELECT * FROM equipments WHERE is_active = 1 AND (rg = ? OR etiqueta = ?)", (parsed, parsed)).fetchone()
+    if not eq and len(norm_code) >= 4:
+        eq = conn.execute(
+            "SELECT * FROM equipments WHERE is_active = 1 AND (REPLACE(UPPER(rg), '-', '') = ? OR REPLACE(UPPER(etiqueta), '-', '') = ?)",
+            (norm_code, norm_code),
+        ).fetchone()
+    closest = [] if eq else _find_closest_equipments_by_rg(conn, parsed)
     conn.close()
-    return {"found": bool(eq), "equipment": dict(eq) if eq else None}
+    return {"found": bool(eq), "parsedCode": parsed, "equipment": dict(eq) if eq else None, "closestMatches": closest}
 
 
 @app.get("/api/exits")
@@ -1300,13 +1619,31 @@ def get_catalogs(_user: Dict[str, Any] = Depends(get_current_user)):
 @app.post("/api/catalogs", status_code=201)
 async def upsert_catalog(payload: Dict[str, Any], user: Dict[str, Any] = Depends(require_perm("manage_settings"))):
     conn = get_connection()
+    cur = conn.execute(
+        "INSERT INTO catalogs (catalog_type, name, color, metadata_json, sort_order, is_active) VALUES (?, ?, ?, ?, 99, 1) ON CONFLICT(catalog_type, name) DO UPDATE SET color = excluded.color, metadata_json = excluded.metadata_json, is_active = 1",
+        (payload["catalog_type"], str(payload["name"]).strip(), payload.get("color", "#475569"), json.dumps(payload.get("metadata") or {})),
+    )
+    conn.commit()
+    cid = cur.lastrowid
+    conn.close()
+    await ws_manager.broadcast("catalogs", "upsert", payload["name"], user["full_name"])
+    return {"id": cid}
+
+
+@app.put("/api/catalogs/{cid}")
+async def update_catalog(cid: int, payload: Dict[str, Any], user: Dict[str, Any] = Depends(require_perm("manage_settings"))):
+    conn = get_connection()
+    existing = conn.execute("SELECT id FROM catalogs WHERE id = ?", (cid,)).fetchone()
+    if not existing:
+        conn.close()
+        raise HTTPException(status_code=404, detail="Item de catálogo não encontrado.")
     conn.execute(
-        "INSERT INTO catalogs (catalog_type, name, color) VALUES (?, ?, ?) ON CONFLICT(catalog_type, name) DO UPDATE SET color = excluded.color, is_active = 1",
-        (payload["catalog_type"], payload["name"], payload.get("color", "#475569")),
+        "UPDATE catalogs SET name = COALESCE(?, name), color = COALESCE(?, color), metadata_json = COALESCE(?, metadata_json) WHERE id = ?",
+        (str(payload["name"]).strip() if payload.get("name") else None, payload.get("color"), json.dumps(payload["metadata"]) if "metadata" in payload else None, cid),
     )
     conn.commit()
     conn.close()
-    await ws_manager.broadcast("catalogs", "upsert", payload["name"], user["full_name"])
+    await ws_manager.broadcast("catalogs", "update", cid, user["full_name"])
     return {"ok": True}
 
 
@@ -1460,38 +1797,118 @@ async def update_user(uid: int, payload: Dict[str, Any], user: Dict[str, Any] = 
     return {"ok": True}
 
 
+def _get_https_config() -> Dict[str, Any]:
+    conn = get_connection()
+    row = conn.execute("SELECT value_json FROM app_settings WHERE key = 'https_config'").fetchone()
+    conn.close()
+    if row:
+        try:
+            parsed = json.loads(row["value_json"])
+            p = int(parsed.get("port", 3443))
+            return {"enabled": parsed.get("enabled", True) is not False, "port": p if 1024 <= p <= 65535 else 3443}
+        except Exception:
+            pass
+    return {"enabled": True, "port": 3443}
+
+
+def _get_current_version() -> str:
+    conn = get_connection()
+    row = conn.execute("SELECT value_json FROM app_settings WHERE key = 'current_version'").fetchone()
+    conn.close()
+    if row:
+        try:
+            v = json.loads(row["value_json"])
+            if isinstance(v, str) and v.strip():
+                return v.strip()
+        except Exception:
+            pass
+    return APP_VERSION
+
+
+def _make_qr_data_url(url: str) -> str:
+    img = qrcode.make(url)
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    return "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
+
+
 @app.get("/api/system/network-info")
 def network_info(user: Dict[str, Any] = Depends(get_current_user)):
     configured_port = _get_configured_port()
+    https_cfg = _get_https_config()
+    cert_status = ensure_local_https_certificate(False)
     lan_ips = []
-    try:
-        hostname = socket.gethostname()
-        for ip in socket.gethostbyname_ex(hostname)[2]:
-            if not ip.startswith("127."):
-                lan_ips.append({
-                    "interface": "Rede Local",
-                    "ip": ip,
-                    "url": f"http://{ip}:{PORT}",
-                    "configuredUrl": f"http://{ip}:{configured_port}",
-                })
-    except Exception:
-        pass
+    for item in get_lan_ipv4_addresses():
+        ip = item["ip"]
+        lan_ips.append({
+            "interface": item["interface"],
+            "ip": ip,
+            "url": f"http://{ip}:{PORT}",
+            "configuredUrl": f"http://{ip}:{configured_port}",
+            "httpsUrl": f"https://{ip}:{https_cfg['port']}",
+        })
     primary = lan_ips[0]["url"] if lan_ips else f"http://localhost:{PORT}"
     configured_primary = lan_ips[0]["configuredUrl"] if lan_ips else f"http://localhost:{configured_port}"
-    img = qrcode.make(primary)
-    buf = io.BytesIO()
-    img.save(buf, format="PNG")
-    qr_data = "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
+    https_primary = lan_ips[0]["httpsUrl"] if lan_ips else f"https://localhost:{https_cfg['port']}"
     return {
         "port": PORT,
         "configuredPort": configured_port,
         "availablePorts": AVAILABLE_PORTS,
         "primaryUrl": primary,
         "configuredPrimaryUrl": configured_primary,
-        "qrDataUrl": qr_data,
+        "qrDataUrl": _make_qr_data_url(primary),
+        "httpsEnabled": https_cfg["enabled"],
+        "httpsPort": https_cfg["port"],
+        "httpsActive": bool(https_cfg["enabled"] and cert_status.get("exists")),
+        "httpsPrimaryUrl": https_primary,
+        "httpsQrDataUrl": _make_qr_data_url(https_primary),
+        "certificate": {
+            "exists": cert_status.get("exists", False),
+            "fingerprint": cert_status.get("fingerprint", ""),
+            "expiresAt": cert_status.get("expiresAt", ""),
+            "sans": cert_status.get("sans", []),
+        },
+        "currentVersion": _get_current_version(),
         "lanIps": lan_ips,
         "paths": get_tec_paths() if user["role"] == "ADMINISTRADOR" else None,
     }
+
+
+@app.get("/api/system/certificate")
+def download_certificate():
+    status = ensure_local_https_certificate(False)
+    cert_path = Path(status["certPath"])
+    if not cert_path.exists():
+        raise HTTPException(status_code=404, detail="Certificado HTTPS local não encontrado.")
+    return FileResponse(str(cert_path), media_type="application/x-x509-ca-cert", filename="tec_local_certificado.crt")
+
+
+@app.post("/api/system/certificate/regenerate")
+def regenerate_certificate(user: Dict[str, Any] = Depends(require_admin)):
+    status = ensure_local_https_certificate(True)
+    conn = get_connection()
+    record_audit_log(conn, "SISTEMA", "CERTIFICADO_HTTPS", "Certificado HTTPS local regenerado com IPs atualizados", user["full_name"], details=status.get("sans"), user_id=user["id"])
+    conn.commit()
+    conn.close()
+    return {"ok": True, "certificate": status}
+
+
+@app.put("/api/system/https-config")
+def update_https_config(payload: Dict[str, Any], user: Dict[str, Any] = Depends(require_admin)):
+    enabled = payload.get("enabled", True) is not False
+    port_num = int(payload.get("port", 3443))
+    if port_num < 1024 or port_num > 65535 or port_num == PORT:
+        raise HTTPException(status_code=400, detail=f"Informe uma porta HTTPS válida entre 1024 e 65535 (diferente da porta HTTP {PORT}).")
+    now = datetime.now(timezone.utc).isoformat()
+    conn = get_connection()
+    conn.execute(
+        "INSERT INTO app_settings (key, value_json, updated_at) VALUES ('https_config', ?, ?) ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at",
+        (json.dumps({"enabled": enabled, "port": port_num}), now),
+    )
+    record_audit_log(conn, "SISTEMA", "CONFIG_HTTPS", f"Configuração HTTPS local atualizada ({'Ativo na porta ' + str(port_num) if enabled else 'Desativado'})", user["full_name"], user_id=user["id"])
+    conn.commit()
+    conn.close()
+    return {"ok": True, "enabled": enabled, "port": port_num, "requiresRestart": True}
 
 
 @app.put("/api/system/port")
@@ -1519,6 +1936,252 @@ def update_paths(payload: Dict[str, Any], _user: Dict[str, Any] = Depends(requir
     paths = ensure_tec_directories(root)
     (get_app_base_dir() / "tec_paths.json").write_text(json.dumps({"root": paths["root"]}, indent=2), encoding="utf-8")
     return {"ok": True, "paths": paths}
+
+
+@app.get("/api/system/updates")
+def list_system_updates(_user: Dict[str, Any] = Depends(require_admin)):
+    conn = get_connection()
+    rows = [dict(r) for r in conn.execute("SELECT * FROM system_updates ORDER BY id DESC LIMIT 50").fetchall()]
+    conn.close()
+    return {"currentVersion": _get_current_version(), "dataDirectory": get_tec_paths()["root"], "updates": rows}
+
+
+@app.post("/api/system/update", status_code=201)
+async def apply_system_update(file: UploadFile = File(...), user: Dict[str, Any] = Depends(require_admin)):
+    raw = await file.read()
+    fname = Path(file.filename or "update.zip").name
+    ext = Path(fname).suffix.lower()
+    if ext not in (".zip", ".exe"):
+        raise HTTPException(status_code=400, detail="Formato inválido. Envie o arquivo .zip ou .exe.")
+    if len(raw) < 1024:
+        raise HTTPException(status_code=400, detail="Arquivo corrompido ou vazio.")
+    pkg_version = f"{_get_current_version()}+upd"
+    if ext == ".zip":
+        if not raw.startswith(b"PK"):
+            raise HTTPException(status_code=400, detail="Assinatura ZIP inválida.")
+        with zipfile.ZipFile(io.BytesIO(raw), "r") as zf:
+            names = zf.namelist()
+            if not names:
+                raise HTTPException(status_code=400, detail="Pacote ZIP vazio.")
+            for mname in ("manifest.json", "package.json"):
+                if mname in names:
+                    try:
+                        parsed = json.loads(zf.read(mname).decode("utf-8"))
+                        if parsed.get("version"):
+                            pkg_version = str(parsed["version"])
+                            break
+                    except Exception:
+                        pass
+    else:
+        if not raw.startswith(b"MZ"):
+            raise HTTPException(status_code=400, detail="Executável Windows (.exe) inválido.")
+
+    conn = get_connection()
+    snap = create_sync_snapshot_backup(conn, user["full_name"], f"Backup automático pré-atualização ({fname})")
+    backup_name = snap["filename"] if snap else ""
+    paths = ensure_tec_directories()
+    now = datetime.now(timezone.utc).isoformat()
+    stamp = now.replace(":", "-").replace(".", "-")[:19]
+    stage_dir = Path(paths["updates"]) / f"stage_{stamp}"
+    staged_app = stage_dir / "program_files"
+    staged_app.mkdir(parents=True, exist_ok=True)
+    pkg_path = stage_dir / fname
+    pkg_path.write_bytes(raw)
+    if ext == ".zip":
+        with zipfile.ZipFile(io.BytesIO(raw), "r") as zf:
+            for member in zf.infolist():
+                if member.is_dir():
+                    continue
+                clean_name = member.filename.replace("\\", "/").lstrip("/")
+                if clean_name.startswith("TEC/") or "tec_estoque.db" in clean_name:
+                    continue
+                dest = resolve_safe_subpath(str(staged_app), clean_name)
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_bytes(zf.read(member.filename))
+    else:
+        (staged_app / "ControleEstoqueTEC.exe").write_bytes(raw)
+
+    app_dir = str(get_app_base_dir())
+    swap_bat = stage_dir / "aplicar_atualizacao_e_reiniciar.bat"
+    swap_bat.write_text(
+        f'@echo off\r\ntitle ESTOQUE TEC - Atualizando\r\ntimeout /t 2 /nobreak >nul\r\ntaskkill /F /IM ControleEstoqueTEC.exe >nul 2>&1\r\ntimeout /t 1 /nobreak >nul\r\nxcopy /E /I /Y "{staged_app}\\*" "{app_dir}\\" >nul 2>&1\r\nstart "" "{app_dir}\\ControleEstoqueTEC.exe"\r\n',
+        encoding="utf-8",
+    )
+    conn.execute(
+        "INSERT INTO app_settings (key, value_json, updated_at) VALUES ('current_version', ?, ?) ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at",
+        (json.dumps(pkg_version), now),
+    )
+    cur = conn.execute(
+        "INSERT INTO system_updates (version, package_name, package_type, status, backup_filename, notes, applied_by, applied_at) VALUES (?, ?, ?, 'APLICADA_AGUARDANDO_REINICIO', ?, ?, ?, ?)",
+        (pkg_version, fname, ext.lstrip(".").upper(), backup_name, f"Preparado em {stage_dir}. Dados preservados em {paths['root']}.", user["full_name"], now),
+    )
+    record_audit_log(conn, "SISTEMA", "ATUALIZACAO_SISTEMA", f'Atualização "{fname}" validada e preparada', user["full_name"], entity_id=cur.lastrowid, user_id=user["id"])
+    conn.commit()
+    uid = cur.lastrowid
+    conn.close()
+    await ws_manager.broadcast("system", "update", pkg_version, user["full_name"])
+    return {"ok": True, "updateId": uid, "version": pkg_version, "backupFilename": backup_name, "dataDirectoryPreserved": paths["root"], "stageDir": str(stage_dir), "swapScript": str(swap_bat)}
+
+
+@app.post("/api/system/updates/{uid}/rollback")
+async def rollback_system_update(uid: int, user: Dict[str, Any] = Depends(require_admin)):
+    conn = get_connection()
+    row = conn.execute("SELECT * FROM system_updates WHERE id = ?", (uid,)).fetchone()
+    if not row or not row["backup_filename"]:
+        conn.close()
+        raise HTTPException(status_code=404, detail="Backup vinculado não encontrado.")
+    paths = ensure_tec_directories()
+    bpath = resolve_safe_subpath(paths["backups"], Path(row["backup_filename"]).name)
+    if not bpath.exists():
+        conn.close()
+        raise HTTPException(status_code=404, detail="Arquivo de backup ausente no disco.")
+    with zipfile.ZipFile(bpath, "r") as zf:
+        get_db_path().write_bytes(zf.read("banco_de_dados/tec_estoque.db"))
+        for member in zf.infolist():
+            if not member.is_dir() and member.filename.split("/")[0] in ("fotografias", "documentos", "planilhas", "inventarios", "relatorios", "configuracoes", "oficina_anexos", "certs"):
+                t = Path(paths["root"]) / member.filename
+                t.parent.mkdir(parents=True, exist_ok=True)
+                t.write_bytes(zf.read(member.filename))
+    conn.execute("UPDATE system_updates SET status = 'REVERTIDA_MANUAL' WHERE id = ?", (uid,))
+    conn.commit()
+    conn.close()
+    await ws_manager.broadcast("backups", "restore", row["backup_filename"], user["full_name"])
+    return {"ok": True, "restoredBackup": row["backup_filename"]}
+
+
+@app.get("/api/audit-logs")
+def get_audit_logs(
+    q: str = "",
+    module: str = "",
+    user: str = "",
+    rg: str = "",
+    limit: int = 200,
+    _user: Dict[str, Any] = Depends(require_any_perm(["view_stock", "view_oficina"])),
+):
+    conn = get_connection()
+    aud = [dict(r) for r in conn.execute("SELECT id, module, action, entity_rg as rg, entity_id, summary, details_json, user_name, created_at FROM audit_logs ORDER BY id DESC LIMIT 400").fetchall()]
+    mov = [dict(r) for r in conn.execute("SELECT id, 'ESTOQUE' as module, action_type as action, equipment_rg as rg, '' as entity_id, summary, details_json, user_name, created_at FROM movement_logs ORDER BY id DESC LIMIT 300").fetchall()]
+    conn.close()
+    combined = sorted([*aud, *mov], key=lambda x: str(x.get("created_at") or ""), reverse=True)
+    ql, mf, uf, rf = q.strip().lower(), module.strip().upper(), user.strip().lower(), rg.strip().lower()
+    out = []
+    for row in combined:
+        if mf and mf != "TODOS" and str(row.get("module") or "").upper() != mf:
+            continue
+        if uf and uf not in str(row.get("user_name") or "").lower():
+            continue
+        if rf and rf not in str(row.get("rg") or "").lower():
+            continue
+        if ql and ql not in f"{row.get('module','')} {row.get('action','')} {row.get('rg','')} {row.get('summary','')} {row.get('user_name','')}".lower():
+            continue
+        out.append(row)
+    return {"logs": out[: max(20, min(500, limit))], "total": len(out)}
+
+
+@app.get("/api/alerts")
+def get_operational_alerts(_user: Dict[str, Any] = Depends(require_any_perm(["view_stock", "view_oficina"]))):
+    conn = get_connection()
+    maint_days, low_part_thr = 7, 2
+    cfg_row = conn.execute("SELECT value_json FROM app_settings WHERE key = 'alerts_config'").fetchone()
+    if cfg_row:
+        try:
+            p = json.loads(cfg_row["value_json"])
+            maint_days = int(p.get("maintenanceAlertDays", 7))
+            low_part_thr = int(p.get("lowPartThreshold", 2))
+        except Exception:
+            pass
+    today_iso = date.today().isoformat()
+    overdue_os = []
+    ord_row = conn.execute("SELECT value_json FROM oficina_state WHERE key = 'orders'").fetchone()
+    if ord_row:
+        try:
+            for o in json.loads(ord_row["value_json"]):
+                if not isinstance(o, dict):
+                    continue
+                if "CONCLU" in str(o.get("statusOS") or "").upper() or o.get("dataConclusao"):
+                    continue
+                prev = str(o.get("previsaoEntrega") or o.get("dataPrevisao") or "").strip()
+                dav = str(o.get("dataAvaliacao") or "").strip()
+                reason = ""
+                if prev and len(prev) == 10 and prev < today_iso:
+                    reason = f"Previsão vencida ({prev})"
+                elif dav and len(dav) == 10:
+                    try:
+                        age = (date.today() - date.fromisoformat(dav)).days
+                        if age > maint_days:
+                            reason = f"Aberta há {age} dias"
+                    except Exception:
+                        pass
+                if reason:
+                    overdue_os.append({
+                        "id": str(o.get("id") or ""),
+                        "osOrcamento": str(o.get("osOrcamento") or ""),
+                        "rg": str(o.get("rg") or ""),
+                        "marca": str(o.get("marca") or ""),
+                        "modelo": str(o.get("modelo") or ""),
+                        "situacao": str(o.get("situacao") or ""),
+                        "reason": reason,
+                    })
+        except Exception:
+            pass
+    low_parts = []
+    for pr in conn.execute("SELECT name, metadata_json FROM catalogs WHERE catalog_type IN ('PECA', 'PECA_ESTOQUE') AND is_active = 1").fetchall():
+        try:
+            meta = json.loads(pr["metadata_json"] or "{}")
+            qty = float(meta.get("quantidade", meta.get("qty")))
+            mn = float(meta.get("minimo", low_part_thr))
+            if qty <= mn:
+                low_parts.append({"name": pr["name"], "quantity": qty, "reason": f"Saldo {qty:g} (mín. {mn:g})"})
+        except Exception:
+            pass
+    prolonged_maint = []
+    now_dt = datetime.now(timezone.utc)
+    for eq in conn.execute("SELECT rg, cdd, logomarca, modelo, updated_at FROM equipments WHERE is_active = 1 AND (NORM_PT(condicao) LIKE '%manutencao%' OR NORM_PT(status) LIKE '%manutencao%')").fetchall():
+        try:
+            dt = datetime.fromisoformat(str(eq["updated_at"]).replace("Z", "+00:00"))
+            days = (now_dt - dt).days
+            if days >= maint_days:
+                prolonged_maint.append({"rg": eq["rg"], "cdd": eq["cdd"], "logomarca": eq["logomarca"], "modelo": eq["modelo"], "days": days})
+        except Exception:
+            pass
+    pending_rev = conn.execute("SELECT COUNT(*) FROM inventory_scans WHERE review_status = 'PARA_CONFERIR'").fetchone()[0]
+    pending_diffs = conn.execute("SELECT COUNT(*) FROM import_diffs WHERE resolution = 'PENDENTE'").fetchone()[0]
+    conn.close()
+    return {
+        "config": {"maintenanceAlertDays": maint_days, "lowPartThreshold": low_part_thr},
+        "overdueOs": overdue_os,
+        "lowParts": low_parts,
+        "prolongedMaintenance": prolonged_maint,
+        "pendingReviewScans": pending_rev,
+        "pendingImportDiffs": pending_diffs,
+        "totalAlerts": len(overdue_os) + len(low_parts) + len(prolonged_maint) + (1 if pending_rev > 0 else 0),
+    }
+
+
+@app.get("/api/global-search")
+def global_search(q: str = "", _user: Dict[str, Any] = Depends(require_any_perm(["view_stock", "view_oficina"]))):
+    nq = norm_pt_sql(q)
+    if not nq:
+        return {"equipments": [], "exits": [], "oficinaOrders": []}
+    like = f"%{nq}%"
+    conn = get_connection()
+    eqs = [dict(r) for r in conn.execute("SELECT rg, cdd, logomarca, modelo, etiqueta, status, condicao, patrimonio FROM equipments WHERE is_active = 1 AND (NORM_PT(rg) LIKE ? OR NORM_PT(etiqueta) LIKE ? OR NORM_PT(modelo) LIKE ? OR NORM_PT(logomarca) LIKE ? OR NORM_PT(patrimonio) LIKE ? OR NORM_PT(os) LIKE ?) ORDER BY rg ASC LIMIT 20", (like,) * 6).fetchall()]
+    exits = [dict(r) for r in conn.execute("SELECT id, equipment_rg as rg, cdd, logomarca, modelo, exit_date, responsible, reason FROM exit_history WHERE NORM_PT(equipment_rg) LIKE ? OR NORM_PT(modelo) LIKE ? OR NORM_PT(responsible) LIKE ? ORDER BY exit_date DESC LIMIT 10", (like, like, like)).fetchall()]
+    oficina_orders = []
+    ord_row = conn.execute("SELECT value_json FROM oficina_state WHERE key = 'orders'").fetchone()
+    if ord_row:
+        try:
+            for o in json.loads(ord_row["value_json"]):
+                if isinstance(o, dict):
+                    hay = norm_pt_sql(f"{o.get('osOrcamento','')} {o.get('osReprocesso','')} {o.get('rg','')} {o.get('marca','')} {o.get('modelo','')} {o.get('cdd','')} {o.get('situacao','')} {o.get('resumoPecas','')}")
+                    if nq in hay:
+                        oficina_orders.append(o)
+                        if len(oficina_orders) >= 20:
+                            break
+        except Exception:
+            pass
+    conn.close()
+    return {"equipments": eqs, "exits": exits, "oficinaOrders": oficina_orders}
 
 
 @app.get("/api/backups")
@@ -1610,7 +2273,7 @@ def _resolve_oficina_file(rel_path: str) -> Path:
 
 
 @app.get("/api/oficina/state")
-def get_oficina_state(_user: Dict[str, Any] = Depends(require_perm("view_stock"))):
+def get_oficina_state(_user: Dict[str, Any] = Depends(require_any_perm(["view_oficina", "view_stock"]))):
     conn = get_connection()
     rows = conn.execute("SELECT key, value_json FROM oficina_state").fetchall()
     data_map = {r["key"]: r["value_json"] for r in rows}
@@ -1673,6 +2336,7 @@ def get_oficina_state(_user: Dict[str, Any] = Depends(require_perm("view_stock")
     cdds = [r[0] for r in conn.execute("SELECT DISTINCT TRIM(cdd) FROM equipments WHERE is_active = 1 AND TRIM(cdd) != ''").fetchall()]
     marcas = [r[0] for r in conn.execute("SELECT DISTINCT TRIM(logomarca) FROM equipments WHERE is_active = 1 AND TRIM(logomarca) != ''").fetchall()]
     modelos = [r[0] for r in conn.execute("SELECT DISTINCT TRIM(modelo) FROM equipments WHERE is_active = 1 AND TRIM(modelo) != ''").fetchall()]
+    server_att_list = [dict(r) for r in conn.execute("SELECT order_id, slot, file_name, mime_type, size_bytes, uploaded_at, rg, uploaded_by FROM oficina_attachments ORDER BY uploaded_at DESC").fetchall()]
     conn.close()
 
     return {
@@ -1683,13 +2347,14 @@ def get_oficina_state(_user: Dict[str, Any] = Depends(require_perm("view_stock")
         "config": config,
         "stockMaintenanceEquipments": [dict(r) for r in maint_rows],
         "stockCatalogHints": {"cdds": cdds, "marcas": marcas, "modelos": modelos},
+        "serverAttachmentList": server_att_list,
     }
 
 
 @app.put("/api/oficina/state")
 async def save_oficina_state(
     payload: Dict[str, Any],
-    user: Dict[str, Any] = Depends(require_any_perm(["edit_stock", "batch_edit", "manage_scrap", "run_inventory"])),
+    user: Dict[str, Any] = Depends(require_any_perm(["create_os", "edit_os", "conclude_os", "reopen_os", "delete_os", "manage_parts", "edit_stock", "batch_edit"])),
 ):
     orders = payload.get("orders")
     parts = payload.get("parts")
@@ -1712,6 +2377,7 @@ async def save_oficina_state(
             """,
             (k, json.dumps(v), now),
         )
+    record_audit_log(conn, "OFICINA", "OFICINA_STATE", f"Estado da Oficina salvo ({len(orders)} OS)", user["full_name"], user_id=user["id"])
     conn.commit()
     conn.close()
     await ws_manager.broadcast("oficina", "update", "state", user["full_name"])
@@ -1721,7 +2387,7 @@ async def save_oficina_state(
 @app.post("/api/oficina/sync-stock-condition")
 async def sync_stock_condition_from_oficina(
     payload: Dict[str, Any],
-    user: Dict[str, Any] = Depends(require_any_perm(["edit_stock", "manage_scrap"])),
+    user: Dict[str, Any] = Depends(require_any_perm(["edit_stock", "conclude_os", "manage_scrap"])),
 ):
     clean_rg = str(payload.get("rg") or "").strip()
     condicao = str(payload.get("condicao") or "").strip()
@@ -1754,21 +2420,61 @@ async def sync_stock_condition_from_oficina(
             now,
         ),
     )
+    record_audit_log(conn, "OFICINA", "SINCRONIZAR_ESTOQUE", f'Condição atualizada no Estoque para "{condicao}" via Oficina', user["full_name"], entity_rg=clean_rg, user_id=user["id"])
     conn.commit()
     conn.close()
     await ws_manager.broadcast("equipments", "update", clean_rg, user["full_name"])
     return {"ok": True, "rg": clean_rg, "condicao": condicao, "status": next_status}
 
 
+@app.get("/api/oficina/attachments/list")
+def list_oficina_attachments(
+    orderId: str = "",
+    rg: str = "",
+    _user: Dict[str, Any] = Depends(require_any_perm(["view_oficina", "view_stock"])),
+):
+    conn = get_connection()
+    if orderId.strip():
+        rows = [dict(r) for r in conn.execute("SELECT order_id, slot, file_name, mime_type, size_bytes, uploaded_at, rg, uploaded_by FROM oficina_attachments WHERE order_id = ? ORDER BY uploaded_at DESC", (orderId.strip(),)).fetchall()]
+    elif rg.strip():
+        rows = [dict(r) for r in conn.execute("SELECT order_id, slot, file_name, mime_type, size_bytes, uploaded_at, rg, uploaded_by FROM oficina_attachments WHERE rg = ? ORDER BY uploaded_at DESC", (rg.strip(),)).fetchall()]
+    else:
+        rows = [dict(r) for r in conn.execute("SELECT order_id, slot, file_name, mime_type, size_bytes, uploaded_at, rg, uploaded_by FROM oficina_attachments ORDER BY uploaded_at DESC LIMIT 500").fetchall()]
+    conn.close()
+    return {"attachments": rows}
+
+
+@app.get("/api/oficina/attachments/{order_id}/{slot}/raw")
+def get_oficina_attachment_raw(
+    order_id: str,
+    slot: str,
+    download: str = "0",
+    _user: Dict[str, Any] = Depends(get_current_user),
+):
+    conn = get_connection()
+    row = conn.execute(
+        "SELECT order_id, slot, file_name, mime_type, rel_path FROM oficina_attachments WHERE order_id = ? AND slot = ?",
+        (order_id.strip(), slot.strip()),
+    ).fetchone()
+    conn.close()
+    if not row:
+        raise HTTPException(status_code=404, detail="Anexo da oficina não encontrado.")
+    abs_path = _resolve_oficina_file(row["rel_path"])
+    if not abs_path.exists():
+        raise HTTPException(status_code=404, detail="Arquivo físico do anexo não encontrado.")
+    disp = "attachment" if download == "1" else "inline"
+    return FileResponse(str(abs_path), media_type=row["mime_type"] or "application/octet-stream", headers={"Content-Disposition": f'{disp}; filename="{row["file_name"]}"'})
+
+
 @app.get("/api/oficina/attachments/{order_id}/{slot}")
 def get_oficina_attachment(
     order_id: str,
     slot: str,
-    _user: Dict[str, Any] = Depends(require_perm("view_stock")),
+    _user: Dict[str, Any] = Depends(require_any_perm(["view_oficina", "view_stock"])),
 ):
     conn = get_connection()
     row = conn.execute(
-        "SELECT order_id, slot, file_name, mime_type, rel_path, uploaded_at FROM oficina_attachments WHERE order_id = ? AND slot = ?",
+        "SELECT order_id, slot, file_name, mime_type, rel_path, uploaded_at, rg, uploaded_by FROM oficina_attachments WHERE order_id = ? AND slot = ?",
         (order_id.strip(), slot.strip()),
     ).fetchone()
     conn.close()
@@ -1787,8 +2493,70 @@ def get_oficina_attachment(
         "fileName": row["file_name"],
         "mimeType": mime,
         "uploadedAt": row["uploaded_at"],
+        "rg": row["rg"] or "",
+        "uploadedBy": row["uploaded_by"] or "Sistema",
         "dataUrl": f"data:{mime};base64,{b64}",
     }
+
+
+def _save_oficina_attachment_to_disk(
+    order_id: str,
+    slot: str,
+    raw: bytes,
+    file_name: str,
+    mime_type: str,
+    rg: str,
+    actor_name: str,
+) -> Dict[str, Any]:
+    if len(raw) > 25 * 1024 * 1024:
+        raise HTTPException(status_code=413, detail="Anexo excede o limite máximo de 25 MB.")
+    safe_name = _sanitize_oficina_part(file_name or f"{order_id}_{slot}.bin") or "anexo.bin"
+    stored_rel = f"{_sanitize_oficina_part(order_id)}_{_sanitize_oficina_part(slot)}_{safe_name}"
+    abs_path = _resolve_oficina_file(stored_rel)
+    abs_path.write_bytes(raw)
+    now = datetime.now(timezone.utc).isoformat()
+    conn = get_connection()
+    conn.execute(
+        """
+        INSERT INTO oficina_attachments (order_id, slot, file_name, mime_type, size_bytes, rel_path, uploaded_at, rg, uploaded_by, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(order_id, slot) DO UPDATE SET
+          file_name = excluded.file_name,
+          mime_type = excluded.mime_type,
+          size_bytes = excluded.size_bytes,
+          rel_path = excluded.rel_path,
+          uploaded_at = excluded.uploaded_at,
+          rg = excluded.rg,
+          uploaded_by = excluded.uploaded_by
+        """,
+        (order_id.strip(), slot.strip(), safe_name, mime_type or "application/octet-stream", len(raw), stored_rel, now, rg, actor_name, now),
+    )
+    record_audit_log(conn, "OFICINA", "ANEXO_OFICINA", f"Anexo salvo na Oficina ({slot}): {safe_name}", actor_name, entity_rg=rg, entity_id=order_id)
+    conn.commit()
+    conn.close()
+    return {"ok": True, "orderId": order_id, "slot": slot, "fileName": safe_name, "mimeType": mime_type, "size": len(raw), "uploadedAt": now, "rg": rg, "uploadedBy": actor_name}
+
+
+@app.post("/api/oficina/attachments/{order_id}/{slot}/upload")
+async def upload_oficina_attachment_multipart(
+    order_id: str,
+    slot: str,
+    rg: str = Form(""),
+    file: UploadFile = File(...),
+    user: Dict[str, Any] = Depends(require_any_perm(["edit_os", "create_os", "manage_attachments", "edit_stock"])),
+):
+    raw = await file.read()
+    res = _save_oficina_attachment_to_disk(
+        order_id.strip(),
+        slot.strip(),
+        raw,
+        file.filename or f"{order_id}_{slot}.bin",
+        file.content_type or "application/octet-stream",
+        rg.strip(),
+        user["full_name"],
+    )
+    await ws_manager.broadcast("oficina", "attachment", order_id.strip(), user["full_name"])
+    return res
 
 
 @app.put("/api/oficina/attachments/{order_id}/{slot}")
@@ -1796,7 +2564,7 @@ async def put_oficina_attachment(
     order_id: str,
     slot: str,
     payload: Dict[str, Any],
-    user: Dict[str, Any] = Depends(require_any_perm(["edit_stock", "manage_attachments", "run_inventory"])),
+    user: Dict[str, Any] = Depends(require_any_perm(["edit_os", "create_os", "manage_attachments", "edit_stock"])),
 ):
     data_url = str(payload.get("dataUrl") or "")
     if not order_id.strip() or not slot.strip() or not data_url:
@@ -1806,38 +2574,23 @@ async def put_oficina_attachment(
         raw = base64.b64decode(b64_part)
     except Exception:
         raise HTTPException(status_code=400, detail="Conteúdo base64 do anexo inválido.")
-    if len(raw) > 25 * 1024 * 1024:
-        raise HTTPException(status_code=413, detail="Anexo excede o limite máximo de 25 MB.")
-    safe_name = _sanitize_oficina_part(payload.get("fileName") or f"{order_id}_{slot}.bin") or "anexo.bin"
-    stored_rel = f"{_sanitize_oficina_part(order_id)}_{_sanitize_oficina_part(slot)}_{safe_name}"
-    abs_path = _resolve_oficina_file(stored_rel)
-    abs_path.write_bytes(raw)
-    now = datetime.now(timezone.utc).isoformat()
-    mime = str(payload.get("mimeType") or "application/octet-stream")
-    conn = get_connection()
-    conn.execute(
-        """
-        INSERT INTO oficina_attachments (order_id, slot, file_name, mime_type, size_bytes, rel_path, uploaded_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(order_id, slot) DO UPDATE SET
-          file_name = excluded.file_name,
-          mime_type = excluded.mime_type,
-          size_bytes = excluded.size_bytes,
-          rel_path = excluded.rel_path,
-          uploaded_at = excluded.uploaded_at
-        """,
-        (order_id.strip(), slot.strip(), safe_name, mime, len(raw), stored_rel, now),
+    res = _save_oficina_attachment_to_disk(
+        order_id.strip(),
+        slot.strip(),
+        raw,
+        str(payload.get("fileName") or f"{order_id}_{slot}.bin"),
+        str(payload.get("mimeType") or "application/octet-stream"),
+        str(payload.get("rg") or "").strip(),
+        user["full_name"],
     )
-    conn.commit()
-    conn.close()
     await ws_manager.broadcast("oficina", "attachment", order_id.strip(), user["full_name"])
-    return {"ok": True, "fileName": safe_name, "size": len(raw)}
+    return res
 
 
 @app.delete("/api/oficina/attachments/order/{order_id}")
 async def delete_oficina_order_attachments(
     order_id: str,
-    user: Dict[str, Any] = Depends(require_any_perm(["edit_stock", "manage_attachments"])),
+    user: Dict[str, Any] = Depends(require_any_perm(["edit_os", "delete_os", "manage_attachments", "edit_stock"])),
 ):
     conn = get_connection()
     rows = conn.execute("SELECT rel_path FROM oficina_attachments WHERE order_id = ?", (order_id.strip(),)).fetchall()
@@ -1859,7 +2612,7 @@ async def delete_oficina_order_attachments(
 async def delete_oficina_attachment(
     order_id: str,
     slot: str,
-    user: Dict[str, Any] = Depends(require_any_perm(["edit_stock", "manage_attachments"])),
+    user: Dict[str, Any] = Depends(require_any_perm(["edit_os", "delete_os", "manage_attachments", "edit_stock"])),
 ):
     conn = get_connection()
     row = conn.execute(
@@ -1890,7 +2643,29 @@ def open_browser_later():
     threading.Timer(1.5, lambda: webbrowser.open(f"http://localhost:{PORT}")).start()
 
 
+def _start_https_parallel_thread():
+    https_cfg = _get_https_config()
+    if not https_cfg["enabled"] or https_cfg["port"] == PORT:
+        return
+    try:
+        cert = ensure_local_https_certificate(False)
+        if cert.get("exists"):
+            def _run_ssl():
+                uvicorn.run(
+                    app,
+                    host="0.0.0.0",
+                    port=https_cfg["port"],
+                    ssl_keyfile=cert["keyPath"],
+                    ssl_certfile=cert["certPath"],
+                    log_level="warning",
+                )
+            threading.Thread(target=_run_ssl, daemon=True).start()
+    except Exception:
+        pass
+
+
 if __name__ == "__main__":
+    _start_https_parallel_thread()
     if os.environ.get("TEC_NO_BROWSER") != "1":
         open_browser_later()
     uvicorn.run(app, host="0.0.0.0", port=PORT)

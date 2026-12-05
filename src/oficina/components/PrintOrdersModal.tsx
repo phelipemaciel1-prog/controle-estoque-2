@@ -48,9 +48,12 @@ export const PrintOrdersModal: React.FC<PrintOrdersModalProps> = ({
 
   return (
     <div className="fixed inset-0 bg-slate-900/70 backdrop-blur-sm z-50 flex items-center justify-center p-2 sm:p-4 overflow-y-auto print-only-root">
-      <div className="bg-white rounded-2xl shadow-2xl w-full max-w-6xl max-h-[92vh] flex flex-col overflow-hidden print-only-root">
+      <div className="bg-white dark:bg-slate-900 rounded-2xl shadow-2xl w-full max-w-6xl max-h-[92vh] flex flex-col overflow-hidden border border-transparent dark:border-slate-800 print-only-root">
         {/* Non-print Modal Toolbar */}
-        <div className="no-print bg-[#17324f] text-white px-5 py-4 flex flex-wrap items-center justify-between gap-3">
+        <div
+          style={{ backgroundColor: 'var(--tec-primary)' }}
+          className="no-print text-white px-5 py-4 flex flex-wrap items-center justify-between gap-3"
+        >
           <div>
             <h3 className="text-base sm:text-lg font-bold">
               Imprimir Linhas Selecionadas ({orders.length} OS)

@@ -5,8 +5,10 @@ export type UserRole = 'ADMINISTRADOR' | 'SUPERVISOR' | 'OPERADOR' | 'CONSULTA';
 
 export type PermissionKey =
   | 'view_stock'
+  | 'create_stock'
   | 'edit_stock'
   | 'batch_edit'
+  | 'delete_stock'
   | 'import_logsmart'
   | 'approve_import'
   | 'manage_attachments'
@@ -16,15 +18,26 @@ export type PermissionKey =
   | 'approve_inventory'
   | 'record_exit'
   | 'export_reports'
+  | 'print_reports'
+  | 'view_oficina'
+  | 'create_os'
+  | 'edit_os'
+  | 'conclude_os'
+  | 'reopen_os'
+  | 'delete_os'
+  | 'manage_parts'
   | 'manage_backups'
   | 'manage_settings'
   | 'manage_users'
-  | 'reset_user_passwords';
+  | 'reset_user_passwords'
+  | 'system_update';
 
 export const ALL_PERMISSIONS: PermissionKey[] = [
   'view_stock',
+  'create_stock',
   'edit_stock',
   'batch_edit',
+  'delete_stock',
   'import_logsmart',
   'approve_import',
   'manage_attachments',
@@ -34,18 +47,29 @@ export const ALL_PERMISSIONS: PermissionKey[] = [
   'approve_inventory',
   'record_exit',
   'export_reports',
+  'print_reports',
+  'view_oficina',
+  'create_os',
+  'edit_os',
+  'conclude_os',
+  'reopen_os',
+  'delete_os',
+  'manage_parts',
   'manage_backups',
   'manage_settings',
   'manage_users',
   'reset_user_passwords',
+  'system_update',
 ];
 
 export const ROLE_DEFAULT_PERMISSIONS: Record<UserRole, PermissionKey[]> = {
   ADMINISTRADOR: [...ALL_PERMISSIONS],
   SUPERVISOR: [
     'view_stock',
+    'create_stock',
     'edit_stock',
     'batch_edit',
+    'delete_stock',
     'import_logsmart',
     'approve_import',
     'manage_attachments',
@@ -55,19 +79,33 @@ export const ROLE_DEFAULT_PERMISSIONS: Record<UserRole, PermissionKey[]> = {
     'approve_inventory',
     'record_exit',
     'export_reports',
+    'print_reports',
+    'view_oficina',
+    'create_os',
+    'edit_os',
+    'conclude_os',
+    'reopen_os',
+    'delete_os',
+    'manage_parts',
     'manage_backups',
     'reset_user_passwords',
   ],
   OPERADOR: [
     'view_stock',
+    'create_stock',
     'edit_stock',
     'manage_attachments',
     'manage_fiscal',
     'manage_scrap',
     'run_inventory',
     'export_reports',
+    'print_reports',
+    'view_oficina',
+    'create_os',
+    'edit_os',
+    'conclude_os',
   ],
-  CONSULTA: ['view_stock', 'export_reports'],
+  CONSULTA: ['view_stock', 'export_reports', 'print_reports', 'view_oficina'],
 };
 
 export interface AuthUser {

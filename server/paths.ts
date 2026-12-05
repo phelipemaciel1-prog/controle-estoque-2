@@ -16,9 +16,24 @@ export interface TecPaths {
   configuracoes: string;
   logs: string;
   oficina_anexos: string;
+  certs: string;
+  updates: string;
 }
 
-const DEFAULT_ROOT = path.resolve(process.cwd(), process.env.TEC_DATA_DIR || 'TEC');
+function getDefaultRoot(): string {
+  if (process.env.TEC_DATA_DIR && process.env.TEC_DATA_DIR.trim()) {
+    return path.resolve(process.env.TEC_DATA_DIR.trim());
+  }
+  const localTec = path.resolve(process.cwd(), 'TEC');
+  if (process.platform === 'win32') {
+    const winDefault = 'C:\\TEC_Dados';
+    const localDb = path.join(localTec, 'banco_de_dados', 'tec_estoque.db');
+    if (fs.existsSync(winDefault) || !fs.existsSync(localDb)) {
+      return path.resolve(winDefault);
+    }
+  }
+  return localTec;
+}
 
 function loadConfiguredRoot(): string {
   const overrideMarker = path.resolve(process.cwd(), 'tec_paths.json');
@@ -32,7 +47,7 @@ function loadConfiguredRoot(): string {
       // Fallback to default root if marker is invalid
     }
   }
-  return DEFAULT_ROOT;
+  return getDefaultRoot();
 }
 
 export function getTecPaths(customRoot?: string): TecPaths {
@@ -52,6 +67,8 @@ export function getTecPaths(customRoot?: string): TecPaths {
     configuracoes: path.join(root, 'configuracoes'),
     logs: path.join(root, 'logs'),
     oficina_anexos: path.join(root, 'oficina_anexos'),
+    certs: path.join(root, 'certs'),
+    updates: path.join(root, 'updates'),
   };
 }
 

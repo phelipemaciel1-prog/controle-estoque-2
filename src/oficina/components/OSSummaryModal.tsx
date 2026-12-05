@@ -142,11 +142,17 @@ export const OSSummaryModal: React.FC<OSSummaryModalProps> = ({
 
   return (
     <div className="fixed inset-0 bg-slate-900/60 backdrop-blur-sm z-50 flex items-center justify-center p-3 sm:p-4 overflow-y-auto print-only-root">
-      <div className="bg-white rounded-2xl shadow-2xl w-full max-w-3xl max-h-[92vh] flex flex-col overflow-hidden print-only-root">
+      <div className="bg-white dark:bg-slate-900 rounded-2xl shadow-2xl w-full max-w-3xl max-h-[92vh] flex flex-col overflow-hidden border border-transparent dark:border-slate-800 print-only-root">
         {/* Header */}
-        <div className="bg-[#17324f] text-white px-5 sm:px-6 py-4 flex items-center justify-between gap-3">
+        <div
+          style={{ backgroundColor: 'var(--tec-primary)' }}
+          className="text-white px-5 sm:px-6 py-4 flex items-center justify-between gap-3"
+        >
           <div className="flex items-center space-x-3 min-w-0">
-            <div className="w-10 h-10 bg-amber-500 rounded-xl flex items-center justify-center font-bold text-white shadow shrink-0">
+            <div
+              style={{ backgroundColor: 'var(--tec-button-bg)' }}
+              className="w-10 h-10 rounded-xl flex items-center justify-center font-bold text-white shadow shrink-0"
+            >
               <FileText className="w-5 h-5" />
             </div>
             <div className="min-w-0">
@@ -227,8 +233,8 @@ export const OSSummaryModal: React.FC<OSSummaryModalProps> = ({
           </div>
         </div>
 
-        {/* Content Body */}
-        <div ref={printableRef} className="p-4 sm:p-6 overflow-y-auto space-y-5 flex-1 text-slate-700">
+        {/* Content Body (kept printable white for consistent prints) */}
+        <div ref={printableRef} className="p-4 sm:p-6 overflow-y-auto space-y-5 flex-1 bg-white text-slate-700">
           {/* Top Info Grid */}
           <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 bg-slate-50 p-4 rounded-xl border border-slate-200">
             <div>
@@ -495,10 +501,11 @@ export const OSSummaryModal: React.FC<OSSummaryModalProps> = ({
         </div>
 
         {/* Footer */}
-        <div className="no-print bg-slate-50 px-6 py-4 border-t border-slate-100 flex justify-end">
+        <div className="no-print bg-slate-50 dark:bg-slate-900/90 px-6 py-4 border-t border-slate-100 dark:border-slate-800 flex justify-end">
           <button
             onClick={onClose}
-            className="px-5 py-2.5 bg-[#17324f] hover:bg-slate-800 text-white rounded-xl text-sm font-bold shadow transition"
+            style={{ backgroundColor: 'var(--tec-primary)' }}
+            className="px-5 py-2.5 hover:opacity-90 text-white rounded-xl text-sm font-bold shadow transition"
           >
             Fechar Resumo
           </button>

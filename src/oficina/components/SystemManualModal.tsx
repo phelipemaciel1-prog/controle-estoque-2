@@ -448,11 +448,17 @@ export const SystemManualModal: React.FC<SystemManualModalProps> = ({
 
   return (
     <div className="no-print fixed inset-0 bg-slate-900/65 backdrop-blur-sm z-50 flex items-center justify-center p-2 sm:p-4">
-      <div className="bg-white rounded-2xl shadow-2xl w-full max-w-5xl h-[90vh] flex flex-col overflow-hidden">
+      <div className="bg-white dark:bg-slate-900 rounded-2xl shadow-2xl w-full max-w-5xl h-[90vh] flex flex-col overflow-hidden border border-transparent dark:border-slate-800">
         {/* Header */}
-        <div className="bg-[#17324f] text-white px-5 sm:px-6 py-4 flex items-center justify-between gap-3 shrink-0">
+        <div
+          style={{ backgroundColor: 'var(--tec-primary)' }}
+          className="text-white px-5 sm:px-6 py-4 flex items-center justify-between gap-3 shrink-0"
+        >
           <div className="flex items-center space-x-3 min-w-0">
-            <div className="w-10 h-10 bg-amber-500 rounded-xl flex items-center justify-center text-white shadow shrink-0">
+            <div
+              style={{ backgroundColor: 'var(--tec-button-bg)' }}
+              className="w-10 h-10 rounded-xl flex items-center justify-center text-white shadow shrink-0"
+            >
               <BookOpen className="w-5 h-5" />
             </div>
             <div className="min-w-0">
@@ -474,7 +480,7 @@ export const SystemManualModal: React.FC<SystemManualModalProps> = ({
         </div>
 
         {/* Search Bar */}
-        <div className="px-4 sm:px-6 py-3 bg-slate-50 border-b border-slate-200 flex flex-col sm:flex-row sm:items-center justify-between gap-2 shrink-0">
+        <div className="px-4 sm:px-6 py-3 bg-slate-50 dark:bg-slate-950/60 border-b border-slate-200 dark:border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-2 shrink-0">
           <div className="relative flex-1">
             <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-2.5" />
             <input
@@ -482,16 +488,16 @@ export const SystemManualModal: React.FC<SystemManualModalProps> = ({
               value={search}
               onChange={e => setSearch(e.target.value)}
               placeholder="Pesquisar no manual (ex: zoom, calendário, anexo, backup, logo, reabrir, imprimir)..."
-              className="w-full bg-white border border-slate-200 rounded-xl pl-10 pr-4 py-2 text-xs sm:text-sm font-medium text-slate-700 focus:outline-none focus:border-amber-500"
+              className="w-full bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl pl-10 pr-4 py-2 text-xs sm:text-sm font-medium text-slate-700 dark:text-slate-200 focus:outline-none focus:border-amber-500"
             />
           </div>
-          <div className="flex items-center space-x-2 text-[11px] font-bold text-slate-500 shrink-0">
-            <span className="inline-flex items-center space-x-1 bg-white border border-slate-200 px-2.5 py-1.5 rounded-lg">
+          <div className="flex items-center space-x-2 text-[11px] font-bold text-slate-500 dark:text-slate-300 shrink-0">
+            <span className="inline-flex items-center space-x-1 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 px-2.5 py-1.5 rounded-lg">
               <ZoomIn className="w-3.5 h-3.5 text-amber-600" />
               <span>Zoom na OS</span>
             </span>
-            <span className="inline-flex items-center space-x-1 bg-white border border-slate-200 px-2.5 py-1.5 rounded-lg">
-              <Calendar className="w-3.5 h-3.5 text-indigo-600" />
+            <span className="inline-flex items-center space-x-1 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 px-2.5 py-1.5 rounded-lg">
+              <Calendar className="w-3.5 h-3.5 text-indigo-600 dark:text-indigo-400" />
               <span>DD/MM/AAAA</span>
             </span>
           </div>
@@ -500,7 +506,7 @@ export const SystemManualModal: React.FC<SystemManualModalProps> = ({
         {/* Body: Sidebar + Content */}
         <div className="flex-1 flex flex-col md:flex-row overflow-hidden">
           {/* Sidebar Navigation */}
-          <aside className="md:w-72 bg-slate-50/70 border-b md:border-b-0 md:border-r border-slate-200 p-3 overflow-x-auto md:overflow-y-auto shrink-0">
+          <aside className="md:w-72 bg-slate-50/70 dark:bg-slate-950/50 border-b md:border-b-0 md:border-r border-slate-200 dark:border-slate-800 p-3 overflow-x-auto md:overflow-y-auto shrink-0">
             <div className="flex md:flex-col gap-1.5">
               {filteredSections.map(sec => {
                 const isActive = activeSection?.id === sec.id;
@@ -509,13 +515,14 @@ export const SystemManualModal: React.FC<SystemManualModalProps> = ({
                     key={sec.id}
                     type="button"
                     onClick={() => setSelectedId(sec.id)}
+                    style={isActive ? { backgroundColor: 'var(--tec-primary)' } : undefined}
                     className={`flex items-center space-x-2.5 px-3 py-2.5 rounded-xl text-left text-xs font-bold transition whitespace-nowrap md:whitespace-normal shrink-0 ${
                       isActive
-                        ? 'bg-[#17324f] text-white shadow-sm'
-                        : 'bg-white md:bg-transparent text-slate-700 hover:bg-slate-200/60 border md:border-0 border-slate-200'
+                        ? 'text-white shadow-sm'
+                        : 'bg-white dark:bg-slate-900 md:bg-transparent text-slate-700 dark:text-slate-200 hover:bg-slate-200/60 dark:hover:bg-slate-800 border md:border-0 border-slate-200 dark:border-slate-800'
                     }`}
                   >
-                    <span className={isActive ? 'text-amber-400' : 'text-slate-500'}>
+                    <span className={isActive ? 'text-amber-400' : 'text-slate-500 dark:text-slate-400'}>
                       {sec.icon}
                     </span>
                     <span className="leading-snug">{sec.title}</span>
@@ -526,7 +533,7 @@ export const SystemManualModal: React.FC<SystemManualModalProps> = ({
           </aside>
 
           {/* Content Area */}
-          <div className="flex-1 p-5 sm:p-6 overflow-y-auto bg-white space-y-5 text-slate-700">
+          <div className="flex-1 p-5 sm:p-6 overflow-y-auto bg-white dark:bg-slate-900 space-y-5 text-slate-700 dark:text-slate-200">
             {!activeSection ? (
               <div className="text-center py-12 text-slate-400">
                 <AlertCircle className="w-10 h-10 mx-auto mb-2 text-slate-300" />
@@ -536,22 +543,22 @@ export const SystemManualModal: React.FC<SystemManualModalProps> = ({
               </div>
             ) : (
               <>
-                <div className="border-b border-slate-100 pb-4">
-                  <div className="inline-flex items-center space-x-2 text-xs font-bold text-amber-700 bg-amber-50 border border-amber-200 px-2.5 py-1 rounded-lg mb-2">
+                <div className="border-b border-slate-100 dark:border-slate-800 pb-4">
+                  <div className="inline-flex items-center space-x-2 text-xs font-bold text-amber-700 dark:text-amber-300 bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 px-2.5 py-1 rounded-lg mb-2">
                     {activeSection.icon}
                     <span>{activeSection.shortTitle}</span>
                   </div>
-                  <h2 className="text-xl font-black text-slate-900">{activeSection.title}</h2>
-                  <p className="text-sm text-slate-500 mt-1">{activeSection.summary}</p>
+                  <h2 className="text-xl font-black text-slate-900 dark:text-slate-100">{activeSection.title}</h2>
+                  <p className="text-sm text-slate-500 dark:text-slate-400 mt-1">{activeSection.summary}</p>
                 </div>
 
                 <div className="space-y-4">
                   {activeSection.items.map((item, idx) => (
                     <div
                       key={idx}
-                      className="rounded-2xl border border-slate-200 bg-slate-50/50 p-4 sm:p-5 space-y-3"
+                      className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-slate-50/50 dark:bg-slate-800/40 p-4 sm:p-5 space-y-3"
                     >
-                      <h4 className="text-sm sm:text-base font-extrabold text-slate-900">
+                      <h4 className="text-sm sm:text-base font-extrabold text-slate-900 dark:text-slate-100">
                         {item.subtitle}
                       </h4>
                       <ul className="space-y-2">
@@ -560,12 +567,12 @@ export const SystemManualModal: React.FC<SystemManualModalProps> = ({
                             <span className="w-5 h-5 rounded-full bg-amber-500 text-white font-bold text-[11px] flex items-center justify-center shrink-0 mt-0.5">
                               {sIdx + 1}
                             </span>
-                            <span className="text-slate-700 leading-relaxed">{step}</span>
+                            <span className="text-slate-700 dark:text-slate-300 leading-relaxed">{step}</span>
                           </li>
                         ))}
                       </ul>
                       {item.tip && (
-                        <div className="bg-sky-50 border border-sky-200 text-sky-900 px-3.5 py-2.5 rounded-xl text-xs font-semibold">
+                        <div className="bg-sky-50 dark:bg-sky-950/40 border border-sky-200 dark:border-sky-800 text-sky-900 dark:text-sky-200 px-3.5 py-2.5 rounded-xl text-xs font-semibold">
                           <strong>Dica:</strong> {item.tip}
                         </div>
                       )}
@@ -578,14 +585,15 @@ export const SystemManualModal: React.FC<SystemManualModalProps> = ({
         </div>
 
         {/* Footer */}
-        <div className="px-5 py-3 bg-slate-50 border-t border-slate-200 flex items-center justify-between shrink-0">
-          <span className="text-xs text-slate-500 font-medium">
+        <div className="px-5 py-3 bg-slate-50 dark:bg-slate-950/60 border-t border-slate-200 dark:border-slate-800 flex items-center justify-between shrink-0">
+          <span className="text-xs text-slate-500 dark:text-slate-400 font-medium">
             {filteredSections.length} seções disponíveis no manual
           </span>
           <button
             type="button"
             onClick={onClose}
-            className="px-5 py-2 bg-[#17324f] hover:bg-slate-800 text-white rounded-xl text-xs sm:text-sm font-bold transition"
+            style={{ backgroundColor: 'var(--tec-primary)' }}
+            className="px-5 py-2 hover:opacity-90 text-white rounded-xl text-xs sm:text-sm font-bold transition"
           >
             Fechar Manual
           </button>
