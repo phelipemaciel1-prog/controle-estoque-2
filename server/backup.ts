@@ -12,6 +12,7 @@ const BACKUP_FOLDERS = [
   'inventarios',
   'relatorios',
   'configuracoes',
+  'oficina_anexos',
 ] as const;
 
 export async function createFullBackup(

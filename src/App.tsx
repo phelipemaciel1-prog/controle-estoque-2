@@ -14,6 +14,7 @@ import {
   Sun,
   Wifi,
   WifiOff,
+  Wrench,
   X,
 } from 'lucide-react';
 import { EquipmentDetailModal } from './components/EquipmentDetailModal';
@@ -21,6 +22,7 @@ import { ExitsView } from './components/ExitsView';
 import { ImportView } from './components/ImportView';
 import { InventoryView } from './components/InventoryView';
 import { LoginView } from './components/LoginView';
+import { OficinaView } from './oficina/OficinaView';
 import { ReportsView } from './components/ReportsView';
 import { ScannerOcrView } from './components/ScannerOcrView';
 import { ScrapFiscalView } from './components/ScrapFiscalView';
@@ -31,6 +33,7 @@ import type { AuthUser, CatalogItem, CompanySettings, ThemeSettings } from './ty
 
 type NavTab =
   | 'estoque'
+  | 'oficina'
   | 'importar'
   | 'scanner'
   | 'inventario'
@@ -188,6 +191,7 @@ export default function App() {
 
   const navItems: Array<{ id: NavTab; label: string; icon: React.ComponentType<{ className?: string }> }> = [
     { id: 'estoque', label: 'Painel de Estoque', icon: LayoutDashboard },
+    { id: 'oficina', label: 'Oficina (OS)', icon: Wrench },
     { id: 'importar', label: 'Importar Log Smart', icon: FileSpreadsheet },
     { id: 'scanner', label: 'Scanner / OCR', icon: ScanBarcode },
     { id: 'inventario', label: 'Inventário', icon: ClipboardCheck },
@@ -326,6 +330,18 @@ export default function App() {
             />
           )}
 
+          {activeTab === 'oficina' && (
+            <OficinaView
+              user={user}
+              syncTrigger={syncTrigger}
+              onOpenEquipmentInStock={(rg) => {
+                setOpenRgTab('dados');
+                setOpenRg(rg);
+              }}
+              onStockUpdated={() => setSyncTrigger((n) => n + 1)}
+            />
+          )}
+
           {activeTab === 'importar' && <ImportView user={user} syncTrigger={syncTrigger} />}
 
           {activeTab === 'scanner' && (
@@ -442,6 +458,7 @@ export default function App() {
               </button>
             </div>
             {[
+              { id: 'oficina' as NavTab, label: 'Oficina (Controle de OS)', icon: Wrench },
               { id: 'sucatas' as NavTab, label: 'Sucatas & Controle Fiscal', icon: Recycle },
               { id: 'saidas' as NavTab, label: 'Histórico de Saídas', icon: History },
               { id: 'relatorios' as NavTab, label: 'Relatórios & PDF', icon: FileText },
@@ -485,6 +502,10 @@ export default function App() {
         syncTrigger={syncTrigger}
         onClose={() => setOpenRg(null)}
         onUpdated={() => setSyncTrigger((n) => n + 1)}
+        onOpenInOficina={() => {
+          setOpenRg(null);
+          setActiveTab('oficina');
+        }}
       />
     </div>
   );

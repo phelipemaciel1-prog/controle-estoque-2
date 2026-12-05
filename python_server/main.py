@@ -1538,7 +1538,7 @@ async def create_backup(payload: Dict[str, Any] = None, user: Dict[str, Any] = D
     db_path = get_db_path()
     with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
         zf.write(db_path, "banco_de_dados/tec_estoque.db")
-        for folder in ("fotografias", "documentos", "planilhas", "inventarios", "relatorios", "configuracoes"):
+        for folder in ("fotografias", "documentos", "planilhas", "inventarios", "relatorios", "configuracoes", "oficina_anexos"):
             fdir = Path(paths["root"]) / folder
             if fdir.exists():
                 for file in fdir.rglob("*"):
@@ -1586,11 +1586,297 @@ async def restore_backup(file: UploadFile = File(...), user: Dict[str, Any] = De
             if member.is_dir():
                 continue
             top = member.filename.split("/")[0]
-            if top in ("fotografias", "documentos", "planilhas", "inventarios", "relatorios", "configuracoes"):
+            if top in ("fotografias", "documentos", "planilhas", "inventarios", "relatorios", "configuracoes", "oficina_anexos"):
                 target = Path(paths["root"]) / member.filename
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.write_bytes(zf.read(member.filename))
     await ws_manager.broadcast("backups", "restore", "full", user["full_name"])
+    return {"ok": True}
+
+
+# ==================== OFICINA (OS) & INTEGRACAO COM ESTOQUE ====================
+
+def _sanitize_oficina_part(value: str) -> str:
+    cleaned = re.sub(r"[^a-zA-Z0-9._-]", "_", str(value or ""))
+    return cleaned[:80]
+
+
+def _resolve_oficina_file(rel_path: str) -> Path:
+    base = Path(ensure_tec_directories()["oficina_anexos"]).resolve()
+    target = (base / Path(rel_path).name).resolve()
+    if target != base and base not in target.parents:
+        raise HTTPException(status_code=400, detail="Caminho de anexo inválido.")
+    return target
+
+
+@app.get("/api/oficina/state")
+def get_oficina_state(_user: Dict[str, Any] = Depends(require_perm("view_stock"))):
+    conn = get_connection()
+    rows = conn.execute("SELECT key, value_json FROM oficina_state").fetchall()
+    data_map = {r["key"]: r["value_json"] for r in rows}
+
+    def safe_load(raw: Optional[str], fallback: Any) -> Any:
+        if not raw:
+            return fallback
+        try:
+            return json.loads(raw)
+        except Exception:
+            return fallback
+
+    initialized = bool(safe_load(data_map.get("initialized"), False))
+    updated_at = int(safe_load(data_map.get("updatedAt"), 0) or 0)
+    orders = safe_load(data_map.get("orders"), [])
+    parts = safe_load(data_map.get("parts"), [])
+    config = safe_load(data_map.get("config"), None)
+
+    if not initialized:
+        paths = ensure_tec_directories()
+        for candidate in (Path(paths["root"]) / "oficina-db.json", Path("data") / "oficina-db.json"):
+            if candidate.exists():
+                try:
+                    raw_legacy = json.loads(candidate.read_text(encoding="utf-8"))
+                    if isinstance(raw_legacy, dict):
+                        initialized = bool(raw_legacy.get("initialized", True))
+                        updated_at = int(raw_legacy.get("updatedAt") or int(datetime.now(timezone.utc).timestamp() * 1000))
+                        orders = raw_legacy.get("orders") if isinstance(raw_legacy.get("orders"), list) else []
+                        parts = raw_legacy.get("parts") if isinstance(raw_legacy.get("parts"), list) else []
+                        config = raw_legacy.get("config") if isinstance(raw_legacy.get("config"), dict) else None
+                        now = datetime.now(timezone.utc).isoformat()
+                        for k, v in (
+                            ("initialized", initialized),
+                            ("updatedAt", updated_at),
+                            ("orders", orders),
+                            ("parts", parts),
+                            ("config", config),
+                        ):
+                            conn.execute(
+                                """
+                                INSERT INTO oficina_state (key, value_json, updated_at) VALUES (?, ?, ?)
+                                ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at
+                                """,
+                                (k, json.dumps(v), now),
+                            )
+                        conn.commit()
+                        break
+                except Exception:
+                    pass
+
+    maint_rows = conn.execute(
+        """
+        SELECT rg, cdd, logomarca, modelo, etiqueta, status, condicao, os, data_estoque, tag_comment, updated_at
+        FROM equipments
+        WHERE is_active = 1
+          AND (NORM_PT(condicao) LIKE '%manutencao%' OR NORM_PT(status) LIKE '%manutencao%')
+        ORDER BY updated_at DESC, rg ASC
+        """
+    ).fetchall()
+    cdds = [r[0] for r in conn.execute("SELECT DISTINCT TRIM(cdd) FROM equipments WHERE is_active = 1 AND TRIM(cdd) != ''").fetchall()]
+    marcas = [r[0] for r in conn.execute("SELECT DISTINCT TRIM(logomarca) FROM equipments WHERE is_active = 1 AND TRIM(logomarca) != ''").fetchall()]
+    modelos = [r[0] for r in conn.execute("SELECT DISTINCT TRIM(modelo) FROM equipments WHERE is_active = 1 AND TRIM(modelo) != ''").fetchall()]
+    conn.close()
+
+    return {
+        "initialized": initialized,
+        "updatedAt": updated_at,
+        "orders": orders,
+        "parts": parts,
+        "config": config,
+        "stockMaintenanceEquipments": [dict(r) for r in maint_rows],
+        "stockCatalogHints": {"cdds": cdds, "marcas": marcas, "modelos": modelos},
+    }
+
+
+@app.put("/api/oficina/state")
+async def save_oficina_state(
+    payload: Dict[str, Any],
+    user: Dict[str, Any] = Depends(require_any_perm(["edit_stock", "batch_edit", "manage_scrap", "run_inventory"])),
+):
+    orders = payload.get("orders")
+    parts = payload.get("parts")
+    if not isinstance(orders, list) or not isinstance(parts, list):
+        raise HTTPException(status_code=400, detail="Payload inválido para estado da Oficina.")
+    now = datetime.now(timezone.utc).isoformat()
+    next_updated_at = int(datetime.now(timezone.utc).timestamp() * 1000)
+    conn = get_connection()
+    for k, v in (
+        ("initialized", True),
+        ("updatedAt", next_updated_at),
+        ("orders", orders),
+        ("parts", parts),
+        ("config", payload.get("config")),
+    ):
+        conn.execute(
+            """
+            INSERT INTO oficina_state (key, value_json, updated_at) VALUES (?, ?, ?)
+            ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at
+            """,
+            (k, json.dumps(v), now),
+        )
+    conn.commit()
+    conn.close()
+    await ws_manager.broadcast("oficina", "update", "state", user["full_name"])
+    return {"ok": True, "updatedAt": next_updated_at}
+
+
+@app.post("/api/oficina/sync-stock-condition")
+async def sync_stock_condition_from_oficina(
+    payload: Dict[str, Any],
+    user: Dict[str, Any] = Depends(require_any_perm(["edit_stock", "manage_scrap"])),
+):
+    clean_rg = str(payload.get("rg") or "").strip()
+    condicao = str(payload.get("condicao") or "").strip()
+    status = str(payload.get("status") or "").strip()
+    obs = str(payload.get("obs") or "").strip()
+    if not clean_rg or not condicao:
+        raise HTTPException(status_code=400, detail="Informe RG e nova condição para atualizar o Estoque.")
+    conn = get_connection()
+    eq = conn.execute("SELECT rg, condicao, status FROM equipments WHERE rg = ? AND is_active = 1", (clean_rg,)).fetchone()
+    if not eq:
+        conn.close()
+        raise HTTPException(status_code=404, detail=f"Equipamento RG {clean_rg} não encontrado no estoque ativo.")
+    now = datetime.now(timezone.utc).isoformat()
+    next_status = status or eq["status"]
+    conn.execute(
+        "UPDATE equipments SET condicao = ?, status = ?, updated_at = ?, updated_by = ? WHERE rg = ?",
+        (condicao, next_status, now, user["full_name"], clean_rg),
+    )
+    sync_equipment_catalogs(conn)
+    conn.execute(
+        """
+        INSERT INTO movement_logs (equipment_rg, action_type, summary, details_json, user_name, created_at)
+        VALUES (?, 'OFICINA_RETORNO', ?, ?, ?, ?)
+        """,
+        (
+            clean_rg,
+            f'Oficina atualizou condição para "{condicao}"' + (f" · {obs}" if obs else ""),
+            json.dumps({"previousCondicao": eq["condicao"], "condicao": condicao, "previousStatus": eq["status"], "status": next_status}),
+            user["full_name"],
+            now,
+        ),
+    )
+    conn.commit()
+    conn.close()
+    await ws_manager.broadcast("equipments", "update", clean_rg, user["full_name"])
+    return {"ok": True, "rg": clean_rg, "condicao": condicao, "status": next_status}
+
+
+@app.get("/api/oficina/attachments/{order_id}/{slot}")
+def get_oficina_attachment(
+    order_id: str,
+    slot: str,
+    _user: Dict[str, Any] = Depends(require_perm("view_stock")),
+):
+    conn = get_connection()
+    row = conn.execute(
+        "SELECT order_id, slot, file_name, mime_type, rel_path, uploaded_at FROM oficina_attachments WHERE order_id = ? AND slot = ?",
+        (order_id.strip(), slot.strip()),
+    ).fetchone()
+    conn.close()
+    if not row:
+        raise HTTPException(status_code=404, detail="Anexo da oficina não encontrado.")
+    abs_path = _resolve_oficina_file(row["rel_path"])
+    if not abs_path.exists():
+        raise HTTPException(status_code=404, detail="Arquivo físico do anexo não encontrado.")
+    raw = abs_path.read_bytes()
+    b64 = base64.b64encode(raw).decode("ascii")
+    mime = row["mime_type"] or "application/octet-stream"
+    return {
+        "ok": True,
+        "orderId": row["order_id"],
+        "slot": row["slot"],
+        "fileName": row["file_name"],
+        "mimeType": mime,
+        "uploadedAt": row["uploaded_at"],
+        "dataUrl": f"data:{mime};base64,{b64}",
+    }
+
+
+@app.put("/api/oficina/attachments/{order_id}/{slot}")
+async def put_oficina_attachment(
+    order_id: str,
+    slot: str,
+    payload: Dict[str, Any],
+    user: Dict[str, Any] = Depends(require_any_perm(["edit_stock", "manage_attachments", "run_inventory"])),
+):
+    data_url = str(payload.get("dataUrl") or "")
+    if not order_id.strip() or not slot.strip() or not data_url:
+        raise HTTPException(status_code=400, detail="Dados do anexo da oficina incompletos.")
+    b64_part = data_url.split(",", 1)[1] if "," in data_url else data_url
+    try:
+        raw = base64.b64decode(b64_part)
+    except Exception:
+        raise HTTPException(status_code=400, detail="Conteúdo base64 do anexo inválido.")
+    if len(raw) > 25 * 1024 * 1024:
+        raise HTTPException(status_code=413, detail="Anexo excede o limite máximo de 25 MB.")
+    safe_name = _sanitize_oficina_part(payload.get("fileName") or f"{order_id}_{slot}.bin") or "anexo.bin"
+    stored_rel = f"{_sanitize_oficina_part(order_id)}_{_sanitize_oficina_part(slot)}_{safe_name}"
+    abs_path = _resolve_oficina_file(stored_rel)
+    abs_path.write_bytes(raw)
+    now = datetime.now(timezone.utc).isoformat()
+    mime = str(payload.get("mimeType") or "application/octet-stream")
+    conn = get_connection()
+    conn.execute(
+        """
+        INSERT INTO oficina_attachments (order_id, slot, file_name, mime_type, size_bytes, rel_path, uploaded_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(order_id, slot) DO UPDATE SET
+          file_name = excluded.file_name,
+          mime_type = excluded.mime_type,
+          size_bytes = excluded.size_bytes,
+          rel_path = excluded.rel_path,
+          uploaded_at = excluded.uploaded_at
+        """,
+        (order_id.strip(), slot.strip(), safe_name, mime, len(raw), stored_rel, now),
+    )
+    conn.commit()
+    conn.close()
+    await ws_manager.broadcast("oficina", "attachment", order_id.strip(), user["full_name"])
+    return {"ok": True, "fileName": safe_name, "size": len(raw)}
+
+
+@app.delete("/api/oficina/attachments/order/{order_id}")
+async def delete_oficina_order_attachments(
+    order_id: str,
+    user: Dict[str, Any] = Depends(require_any_perm(["edit_stock", "manage_attachments"])),
+):
+    conn = get_connection()
+    rows = conn.execute("SELECT rel_path FROM oficina_attachments WHERE order_id = ?", (order_id.strip(),)).fetchall()
+    for r in rows:
+        try:
+            abs_path = _resolve_oficina_file(r["rel_path"])
+            if abs_path.exists():
+                abs_path.unlink()
+        except Exception:
+            pass
+    conn.execute("DELETE FROM oficina_attachments WHERE order_id = ?", (order_id.strip(),))
+    conn.commit()
+    conn.close()
+    await ws_manager.broadcast("oficina", "attachment-delete", order_id.strip(), user["full_name"])
+    return {"ok": True}
+
+
+@app.delete("/api/oficina/attachments/{order_id}/{slot}")
+async def delete_oficina_attachment(
+    order_id: str,
+    slot: str,
+    user: Dict[str, Any] = Depends(require_any_perm(["edit_stock", "manage_attachments"])),
+):
+    conn = get_connection()
+    row = conn.execute(
+        "SELECT rel_path FROM oficina_attachments WHERE order_id = ? AND slot = ?",
+        (order_id.strip(), slot.strip()),
+    ).fetchone()
+    if row:
+        try:
+            abs_path = _resolve_oficina_file(row["rel_path"])
+            if abs_path.exists():
+                abs_path.unlink()
+        except Exception:
+            pass
+        conn.execute("DELETE FROM oficina_attachments WHERE order_id = ? AND slot = ?", (order_id.strip(), slot.strip()))
+        conn.commit()
+    conn.close()
+    await ws_manager.broadcast("oficina", "attachment-delete", order_id.strip(), user["full_name"])
     return {"ok": True}
 
 

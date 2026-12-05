@@ -15,6 +15,7 @@ export interface TecPaths {
   backups: string;
   configuracoes: string;
   logs: string;
+  oficina_anexos: string;
 }
 
 const DEFAULT_ROOT = path.resolve(process.cwd(), process.env.TEC_DATA_DIR || 'TEC');
@@ -50,6 +51,7 @@ export function getTecPaths(customRoot?: string): TecPaths {
     backups: path.join(root, 'backups'),
     configuracoes: path.join(root, 'configuracoes'),
     logs: path.join(root, 'logs'),
+    oficina_anexos: path.join(root, 'oficina_anexos'),
   };
 }
 

@@ -67,8 +67,8 @@ function getConfiguredServerPort(): number {
 const PORT = Number(process.env.PORT || getConfiguredServerPort() || 3000);
 
 const app = express();
-app.use(express.json({ limit: '25mb' }));
-app.use(express.urlencoded({ extended: true, limit: '25mb' }));
+app.use(express.json({ limit: '50mb' }));
+app.use(express.urlencoded({ extended: true, limit: '50mb' }));
 
 const uploadMemory = multer({
   storage: multer.memoryStorage(),
@@ -2158,6 +2158,319 @@ app.post(
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Falha na restauração do backup.' });
     }
+  }
+);
+
+// ==================== OFICINA (OS) & INTEGRACAO COM ESTOQUE ====================
+
+function sanitizeOficinaPart(value: string): string {
+  return String(value || '')
+    .replace(/[^a-zA-Z0-9._-]/g, '_')
+    .slice(0, 80);
+}
+
+function getOficinaStateRows(db: ReturnType<typeof getDb>) {
+  const rows = db.prepare('SELECT key, value_json, updated_at FROM oficina_state').all() as Array<{
+    key: string;
+    value_json: string;
+    updated_at: string;
+  }>;
+  const map: Record<string, string> = {};
+  for (const r of rows) {
+    map[r.key] = r.value_json;
+  }
+  const safeParse = <T,>(raw: string | undefined, fallback: T): T => {
+    if (!raw) return fallback;
+    try {
+      return JSON.parse(raw) as T;
+    } catch {
+      return fallback;
+    }
+  };
+  let initialized = safeParse<boolean>(map.initialized, false);
+  let updatedAt = safeParse<number>(map.updatedAt, 0);
+  let orders = safeParse<unknown[]>(map.orders, []);
+  let parts = safeParse<string[]>(map.parts, []);
+  let config = safeParse<Record<string, unknown> | null>(map.config, null);
+
+  // Auto-detect legacy data/oficina-db.json if server oficina_state is not yet initialized
+  if (!initialized) {
+    const legacyCandidates = [
+      path.join(getTecPaths().root, 'oficina-db.json'),
+      path.resolve(process.cwd(), 'data', 'oficina-db.json'),
+    ];
+    for (const candidate of legacyCandidates) {
+      if (fs.existsSync(candidate)) {
+        try {
+          const rawLegacy = JSON.parse(fs.readFileSync(candidate, 'utf8'));
+          if (rawLegacy && typeof rawLegacy === 'object') {
+            initialized = Boolean(rawLegacy.initialized ?? true);
+            updatedAt = Number(rawLegacy.updatedAt || Date.now());
+            orders = Array.isArray(rawLegacy.orders) ? rawLegacy.orders : [];
+            parts = Array.isArray(rawLegacy.parts) ? rawLegacy.parts : [];
+            config = rawLegacy.config && typeof rawLegacy.config === 'object' ? rawLegacy.config : null;
+            const now = new Date().toISOString();
+            const upsert = db.prepare(`
+              INSERT INTO oficina_state (key, value_json, updated_at) VALUES (?, ?, ?)
+              ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at
+            `);
+            upsert.run('initialized', JSON.stringify(initialized), now);
+            upsert.run('updatedAt', JSON.stringify(updatedAt), now);
+            upsert.run('orders', JSON.stringify(orders), now);
+            upsert.run('parts', JSON.stringify(parts), now);
+            upsert.run('config', JSON.stringify(config), now);
+            break;
+          }
+        } catch {
+          // ignore unreadable legacy file
+        }
+      }
+    }
+  }
+
+  return { initialized, updatedAt, orders, parts, config };
+}
+
+app.get('/api/oficina/state', authenticateMiddleware, requirePermission('view_stock'), (_req, res) => {
+  const db = getDb();
+  const state = getOficinaStateRows(db);
+  const stockMaintenanceEquipments = db
+    .prepare(`
+      SELECT rg, cdd, logomarca, modelo, etiqueta, status, condicao, os, data_estoque, tag_comment, updated_at
+      FROM equipments
+      WHERE is_active = 1
+        AND (NORM_PT(condicao) LIKE '%manutencao%' OR NORM_PT(status) LIKE '%manutencao%')
+      ORDER BY updated_at DESC, rg ASC
+    `)
+    .all();
+
+  const stockCatalogHints = {
+    cdds: (db.prepare("SELECT DISTINCT TRIM(cdd) as v FROM equipments WHERE is_active = 1 AND TRIM(cdd) != ''").all() as Array<{ v: string }>).map((r) => r.v),
+    marcas: (db.prepare("SELECT DISTINCT TRIM(logomarca) as v FROM equipments WHERE is_active = 1 AND TRIM(logomarca) != ''").all() as Array<{ v: string }>).map((r) => r.v),
+    modelos: (db.prepare("SELECT DISTINCT TRIM(modelo) as v FROM equipments WHERE is_active = 1 AND TRIM(modelo) != ''").all() as Array<{ v: string }>).map((r) => r.v),
+  };
+
+  res.json({
+    ...state,
+    stockMaintenanceEquipments,
+    stockCatalogHints,
+  });
+});
+
+app.put(
+  '/api/oficina/state',
+  authenticateMiddleware,
+  requireAnyPermission(['edit_stock', 'batch_edit', 'manage_scrap', 'run_inventory']),
+  (req: AuthenticatedRequest, res) => {
+    const body = req.body as {
+      orders?: unknown[];
+      parts?: string[];
+      config?: Record<string, unknown> | null;
+    };
+    if (!body || !Array.isArray(body.orders) || !Array.isArray(body.parts)) {
+      res.status(400).json({ error: 'Payload inválido para estado da Oficina.' });
+      return;
+    }
+
+    const db = getDb();
+    const now = new Date().toISOString();
+    const nextUpdatedAt = Date.now();
+    const upsert = db.prepare(`
+      INSERT INTO oficina_state (key, value_json, updated_at) VALUES (?, ?, ?)
+      ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at
+    `);
+    const tx = db.transaction(() => {
+      upsert.run('initialized', JSON.stringify(true), now);
+      upsert.run('updatedAt', JSON.stringify(nextUpdatedAt), now);
+      upsert.run('orders', JSON.stringify(body.orders), now);
+      upsert.run('parts', JSON.stringify(body.parts), now);
+      upsert.run('config', JSON.stringify(body.config ?? null), now);
+    });
+    tx();
+
+    broadcastSync('oficina', 'update', 'state', req.user!.full_name);
+    res.json({ ok: true, updatedAt: nextUpdatedAt });
+  }
+);
+
+app.post(
+  '/api/oficina/sync-stock-condition',
+  authenticateMiddleware,
+  requireAnyPermission(['edit_stock', 'manage_scrap']),
+  (req: AuthenticatedRequest, res) => {
+    const { rg, condicao, status, obs } = req.body as {
+      rg?: string;
+      condicao?: string;
+      status?: string;
+      obs?: string;
+    };
+    const cleanRg = String(rg || '').trim();
+    if (!cleanRg || !condicao?.trim()) {
+      res.status(400).json({ error: 'Informe RG e nova condição para atualizar o Estoque.' });
+      return;
+    }
+
+    const db = getDb();
+    const eq = db.prepare('SELECT rg, condicao, status FROM equipments WHERE rg = ? AND is_active = 1').get(cleanRg) as
+      | { rg: string; condicao: string; status: string }
+      | undefined;
+    if (!eq) {
+      res.status(404).json({ error: `Equipamento RG ${cleanRg} não encontrado no estoque ativo.` });
+      return;
+    }
+
+    const now = new Date().toISOString();
+    const nextStatus = status?.trim() || eq.status;
+    db.prepare('UPDATE equipments SET condicao = ?, status = ?, updated_at = ?, updated_by = ? WHERE rg = ?').run(
+      condicao.trim(),
+      nextStatus,
+      now,
+      req.user!.full_name,
+      cleanRg
+    );
+    syncEquipmentCatalogs(db);
+
+    db.prepare(`
+      INSERT INTO movement_logs (equipment_rg, action_type, summary, details_json, user_name, created_at)
+      VALUES (?, 'OFICINA_RETORNO', ?, ?, ?, ?)
+    `).run(
+      cleanRg,
+      `Oficina atualizou condição para "${condicao.trim()}"${obs ? ` · ${obs}` : ''}`,
+      JSON.stringify({ previousCondicao: eq.condicao, condicao: condicao.trim(), previousStatus: eq.status, status: nextStatus }),
+      req.user!.full_name,
+      now
+    );
+
+    broadcastSync('equipments', 'update', cleanRg, req.user!.full_name);
+    res.json({ ok: true, rg: cleanRg, condicao: condicao.trim(), status: nextStatus });
+  }
+);
+
+app.get('/api/oficina/attachments/:orderId/:slot', authenticateMiddleware, requirePermission('view_stock'), (req, res) => {
+  const orderId = String(req.params.orderId || '').trim();
+  const slot = String(req.params.slot || '').trim();
+  const db = getDb();
+  const row = db
+    .prepare('SELECT order_id, slot, file_name, mime_type, rel_path, uploaded_at FROM oficina_attachments WHERE order_id = ? AND slot = ?')
+    .get(orderId, slot) as
+    | { order_id: string; slot: string; file_name: string; mime_type: string; rel_path: string; uploaded_at: string }
+    | undefined;
+  if (!row) {
+    res.status(404).json({ error: 'Anexo da oficina não encontrado.' });
+    return;
+  }
+  const paths = ensureTecDirectories();
+  const abs = resolveSafeSubpath(paths.oficina_anexos, row.rel_path);
+  if (!fs.existsSync(abs)) {
+    res.status(404).json({ error: 'Arquivo físico do anexo não encontrado.' });
+    return;
+  }
+  const buf = fs.readFileSync(abs);
+  const dataUrl = `data:${row.mime_type || 'application/octet-stream'};base64,${buf.toString('base64')}`;
+  res.json({
+    ok: true,
+    orderId: row.order_id,
+    slot: row.slot,
+    fileName: row.file_name,
+    mimeType: row.mime_type,
+    uploadedAt: row.uploaded_at,
+    dataUrl,
+  });
+});
+
+app.put(
+  '/api/oficina/attachments/:orderId/:slot',
+  authenticateMiddleware,
+  requireAnyPermission(['edit_stock', 'manage_attachments', 'run_inventory']),
+  (req: AuthenticatedRequest, res) => {
+    const orderId = String(req.params.orderId || '').trim();
+    const slot = String(req.params.slot || '').trim();
+    const { fileName, mimeType, dataUrl } = req.body as {
+      fileName?: string;
+      mimeType?: string;
+      dataUrl?: string;
+    };
+    if (!orderId || !slot || !dataUrl) {
+      res.status(400).json({ error: 'Dados do anexo da oficina incompletos.' });
+      return;
+    }
+    const commaIdx = dataUrl.indexOf(',');
+    const base64Part = commaIdx >= 0 ? dataUrl.slice(commaIdx + 1) : dataUrl;
+    const buf = Buffer.from(base64Part, 'base64');
+    if (buf.length > 25 * 1024 * 1024) {
+      res.status(413).json({ error: 'Anexo excede o limite máximo de 25 MB.' });
+      return;
+    }
+
+    const safeFileName = sanitizeOficinaPart(fileName || `${orderId}_${slot}.bin`) || `${Date.now()}.bin`;
+    const storedRel = `${sanitizeOficinaPart(orderId)}_${sanitizeOficinaPart(slot)}_${safeFileName}`;
+    const paths = ensureTecDirectories();
+    const abs = resolveSafeSubpath(paths.oficina_anexos, storedRel);
+    fs.writeFileSync(abs, buf);
+
+    const now = new Date().toISOString();
+    const db = getDb();
+    db.prepare(`
+      INSERT INTO oficina_attachments (order_id, slot, file_name, mime_type, size_bytes, rel_path, uploaded_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(order_id, slot) DO UPDATE SET
+        file_name = excluded.file_name,
+        mime_type = excluded.mime_type,
+        size_bytes = excluded.size_bytes,
+        rel_path = excluded.rel_path,
+        uploaded_at = excluded.uploaded_at
+    `).run(orderId, slot, safeFileName, mimeType || 'application/octet-stream', buf.length, storedRel, now);
+
+    broadcastSync('oficina', 'attachment', orderId, req.user!.full_name);
+    res.json({ ok: true, fileName: safeFileName, size: buf.length });
+  }
+);
+
+app.delete(
+  '/api/oficina/attachments/order/:orderId',
+  authenticateMiddleware,
+  requireAnyPermission(['edit_stock', 'manage_attachments']),
+  (req: AuthenticatedRequest, res) => {
+    const orderId = String(req.params.orderId || '').trim();
+    const db = getDb();
+    const rows = db.prepare('SELECT rel_path FROM oficina_attachments WHERE order_id = ?').all(orderId) as Array<{ rel_path: string }>;
+    const paths = ensureTecDirectories();
+    for (const r of rows) {
+      try {
+        const abs = resolveSafeSubpath(paths.oficina_anexos, r.rel_path);
+        if (fs.existsSync(abs)) fs.unlinkSync(abs);
+      } catch {
+        // ignore missing file
+      }
+    }
+    db.prepare('DELETE FROM oficina_attachments WHERE order_id = ?').run(orderId);
+    broadcastSync('oficina', 'attachment-delete', orderId, req.user!.full_name);
+    res.json({ ok: true });
+  }
+);
+
+app.delete(
+  '/api/oficina/attachments/:orderId/:slot',
+  authenticateMiddleware,
+  requireAnyPermission(['edit_stock', 'manage_attachments']),
+  (req: AuthenticatedRequest, res) => {
+    const orderId = String(req.params.orderId || '').trim();
+    const slot = String(req.params.slot || '').trim();
+    const db = getDb();
+    const row = db.prepare('SELECT rel_path FROM oficina_attachments WHERE order_id = ? AND slot = ?').get(orderId, slot) as
+      | { rel_path: string }
+      | undefined;
+    if (row) {
+      try {
+        const abs = resolveSafeSubpath(ensureTecDirectories().oficina_anexos, row.rel_path);
+        if (fs.existsSync(abs)) fs.unlinkSync(abs);
+      } catch {
+        // ignore missing file
+      }
+      db.prepare('DELETE FROM oficina_attachments WHERE order_id = ? AND slot = ?').run(orderId, slot);
+    }
+    broadcastSync('oficina', 'attachment-delete', orderId, req.user!.full_name);
+    res.json({ ok: true });
   }
 );
 

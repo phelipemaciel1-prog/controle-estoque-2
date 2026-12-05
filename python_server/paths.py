@@ -50,6 +50,7 @@ def get_tec_paths(custom_root: str | None = None) -> Dict[str, str]:
         "backups": str(root / "backups"),
         "configuracoes": str(root / "configuracoes"),
         "logs": str(root / "logs"),
+        "oficina_anexos": str(root / "oficina_anexos"),
     }
 
 

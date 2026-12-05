@@ -18,6 +18,7 @@ import {
   Tag,
   Trash2,
   Upload,
+  Wrench,
   X,
 } from 'lucide-react';
 import { apiFetch, buildAuthenticatedFileUrl } from '../lib/api';
@@ -43,6 +44,7 @@ interface EquipmentDetailModalProps {
   syncTrigger: number;
   onClose: () => void;
   onUpdated: () => void;
+  onOpenInOficina?: () => void;
 }
 
 interface DetailResponse {
@@ -62,6 +64,7 @@ export const EquipmentDetailModal: React.FC<EquipmentDetailModalProps> = ({
   syncTrigger,
   onClose,
   onUpdated,
+  onOpenInOficina,
 }) => {
   const [tab, setTab] = useState(initialTab);
   const [detail, setDetail] = useState<DetailResponse | null>(null);
@@ -561,6 +564,17 @@ export const EquipmentDetailModal: React.FC<EquipmentDetailModalProps> = ({
                   <Printer className="w-3.5 h-3.5" />
                   Imprimir Tela
                 </button>
+                {onOpenInOficina && (
+                  <button
+                    type="button"
+                    onClick={onOpenInOficina}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg bg-amber-500 hover:bg-amber-600 text-white whitespace-nowrap"
+                    title="Ir para o módulo Oficina (OS)"
+                  >
+                    <Wrench className="w-3.5 h-3.5" />
+                    Oficina (OS)
+                  </button>
+                )}
               </>
             )}
             <button

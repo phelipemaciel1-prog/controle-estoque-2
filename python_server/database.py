@@ -264,6 +264,24 @@ def init_db() -> None:
           created_at TEXT NOT NULL,
           notes TEXT NOT NULL DEFAULT ''
         );
+
+        CREATE TABLE IF NOT EXISTS oficina_state (
+          key TEXT PRIMARY KEY,
+          value_json TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS oficina_attachments (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          order_id TEXT NOT NULL,
+          slot TEXT NOT NULL,
+          file_name TEXT NOT NULL,
+          mime_type TEXT NOT NULL DEFAULT 'application/octet-stream',
+          size_bytes INTEGER NOT NULL DEFAULT 0,
+          rel_path TEXT NOT NULL,
+          uploaded_at TEXT NOT NULL,
+          UNIQUE(order_id, slot)
+        );
         """
     )
 
